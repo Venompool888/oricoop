@@ -196,6 +196,78 @@ static partial class NetTests
         Check(Same(result, data) && ((IPEndPoint)from).Port == 2, "direct frame did not round trip");
     }
 
+    static byte[] Copy(byte[] buffer, int length)
+    {
+        byte[] copy = new byte[length]; Buffer.BlockCopy(buffer, 0, copy, 0, length); return copy;
+    }
+
+    static byte[] Created(byte[] request, string code, int nonceDelta)
+    {
+        byte[] created = Frame(3, 13); Buffer.BlockCopy(request, 3, created, 3, 4);
+        created[3] = (byte)(created[3] + nonceDelta);
+        Encoding.ASCII.GetBytes(code, 0, 6, created, 7);
+        return created;
+    }
+
+    // T-125: the relay forgot the room (restart, or the host silent for 30 s) and ignores its keep-alives. The host
+    // must ask again with the same nonce and identity plus a reclaim block naming the old code, stay Ready meanwhile,
+    // and take whatever code the relay gives back; while the relay answers, it must never ask again.
+    static void RelayRenew()
+    {
+        FakeClock clock = new FakeClock(); FakeNetwork network = new FakeNetwork(clock);
+        FakeTransport server = network.Open(12401), socket = network.Open(12402);
+        RelayTransport host = new RelayTransport(server.Endpoint, true, null, socket, delegate { return clock.Seconds; });
+        byte[] buffer = new byte[256]; EndPoint from; int length = server.Receive(buffer, out from);
+        Check(length == 18 && buffer[2] == 1, "first host request (no reclaim block)");
+        byte[] first = Copy(buffer, length);
+        string code = new string('A', 6);
+        byte[] created = Created(first, code, 0);
+        server.SendTo(created, 0, created.Length, socket.Endpoint); host.Update();
+        Check(host.Ready && host.RoomCode == code, "room created");
+        byte[] ack = Frame(13, 3); double lastAck = clock.Seconds;
+        for (int i = 0; i < 600; i++)
+        {
+            clock.Advance(100); host.Update();
+            while ((length = server.Receive(buffer, out from)) > 0)
+            {
+                Check(buffer[2] != 1, "asked for a room the relay still answers for");
+                if (buffer[2] == 9) { server.SendTo(ack, 0, ack.Length, socket.Endpoint); lastAck = clock.Seconds; }
+            }
+            host.Update();
+        }
+        int keepAlives = 0; byte[] renew = null; double renewedAt = 0;
+        while (renew == null && clock.Seconds - lastAck < 30)
+        {
+            clock.Advance(100); host.Update();
+            while ((length = server.Receive(buffer, out from)) > 0)
+            {
+                if (buffer[2] == 9) keepAlives++;
+                else if (buffer[2] == 1 && renew == null) { renew = Copy(buffer, length); renewedAt = clock.Seconds; }
+            }
+        }
+        Check(renew != null, "host never asked for its lost room again");
+        Check(keepAlives >= 2 && renewedAt - lastAck >= 12 - 0.01 && renewedAt - lastAck <= 12.6,
+            "renewal after 12 s of silence (" + (renewedAt - lastAck) + " s, " + keepAlives + " keep-alives)");
+        Check(renew.Length == first.Length + 7, "renewal carries a 7-byte reclaim block");
+        for (int i = 3; i < first.Length; i++) Check(renew[i] == first[i], "renewal keeps nonce and identity (byte " + i + ")");
+        Check(renew[first.Length] == 0x43 && Encoding.ASCII.GetString(renew, first.Length + 1, 6) == code, "reclaim block names the old code");
+        Check(host.Ready && host.RoomCode == code, "stays ready on the old code while renewing");
+        clock.Advance(500); host.Update();
+        Check(server.Receive(buffer, out from) > 0 && buffer[2] == 1, "keeps asking every 0.5 s");
+        byte[] stranger = Created(first, "CCCCCC", 1);   // another host's nonce
+        server.SendTo(stranger, 0, stranger.Length, socket.Endpoint); host.Update();
+        Check(host.RoomCode == code, "a reply for another nonce is ignored");
+        string renewed = new string('B', 6);   // an older relay cannot reclaim: new code
+        created = Created(first, renewed, 0);
+        server.SendTo(created, 0, created.Length, socket.Endpoint); host.Update();
+        Check(host.Ready && host.RoomCode == renewed, "host takes the code the relay gives back");
+        while (server.Receive(buffer, out from) > 0) { }
+        clock.Advance(5000); host.Update();
+        length = server.Receive(buffer, out from);
+        Check(length == 9 && buffer[2] == 9 && Encoding.ASCII.GetString(buffer, 3, 6) == renewed, "keep-alives resume for the new code");
+        Check(server.Receive(buffer, out from) == 0, "no further room requests once answered");
+    }
+
     static void RelayHubRouting()
     {
         RelayRig r = new RelayRig(); RelayHub hub = new RelayHub(r.Host);

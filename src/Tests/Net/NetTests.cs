@@ -97,6 +97,7 @@ static partial class NetTests
         Run("relay rejects frames from other endpoints", RelaySpoof);
         Run("relay direct punch and data frames", RelayDirect);
         Run("relay hub routes and removes peers", RelayHubRouting);
+        Run("relay host asks for its lost room again with a reclaim block (T-125)", RelayRenew);
         return failures == 0 ? 0 : 1;
     }
 }

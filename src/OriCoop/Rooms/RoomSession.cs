@@ -73,7 +73,10 @@ namespace OriCoop.Rooms
         }
         public double BeatSeconds = 30, BackupSeconds = 60, WaitSeconds = 2;
         int generation, slot = -1;
-        bool liveSent, waiting, polling, uploading, leaving, leaveQueued;
+        // The live (relay) code the room server has from us; sent again whenever the game's code changes, e.g. when
+        // the relay lost the room and the host got a new code (T-125). Was sent once per enter.
+        string liveSent;
+        bool liveSending, waiting, polling, uploading, leaving, leaveQueued;
         double now, nextBeat, nextBackup, waitUntil;
         long lastPlayed;
         byte[] queued;
@@ -198,7 +201,7 @@ namespace OriCoop.Rooms
                         Leave();
                         return;
                     }
-                    liveSent = false;
+                    liveSent = null;
                     nextBeat = now + BeatSeconds;
                     game.Host(slot, relay);
                     lastPlayed = game.PlayedSeconds;
@@ -249,20 +252,25 @@ namespace OriCoop.Rooms
         {
             now = seconds;
             if (!Active || leaving) return;
-            if (Holder && slot >= 0 && !liveSent && !string.IsNullOrEmpty(game.LiveCode))
+            string live = game.LiveCode;
+            if (Holder && slot >= 0 && !liveSending && !string.IsNullOrEmpty(live) && live != liveSent)
             {
-                liveSent = true;
-                string code = game.LiveCode;
+                liveSending = true;
+                int entered = generation;
                 Call(delegate
                 {
-                    return client.Live(auth, Save, code);
+                    return client.Live(auth, Save, live);
                 }, delegate(RoomReply r)
                 {
+                    liveSending = false;
+                    if (entered != generation) return;
                     if (!r.Ok)
                     {
-                        liveSent = false;
+                        liveSent = null;
                         Fail(r.Error);
+                        return;
                     }
+                    liveSent = live;
                 });
             }
             if ((Holder || waiting) && now >= nextBeat && !polling)

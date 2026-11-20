@@ -34,6 +34,12 @@ namespace OriCoop.Net
         private const double PunchIntervalSeconds = 0.1;
         private const double PunchSeconds = 2.0;
         private const double DirectTimeoutSeconds = 3.0;
+        // T-125: a relay restart, or a host silent for 30 s, deletes the room and the relay then ignores our
+        // keep-alives. After this long without any reply the host asks for its room again: same nonce (a relay that
+        // still has the room just answers with the same code), plus a reclaim block naming the old code so a relay
+        // that lost it can give the same code back and guests reconnect with what they have.
+        private const double RenewSilenceSeconds = 12.0;
+        private const byte ReclaimTag = 0x43;   // 'C', after the identity block; older relays ignore trailing bytes
         private const string CodeAlphabet = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";   // T-046: digit codes; letter codes from older servers still accepted
 
         private static readonly IPAddress VirtualAddress = IPAddress.Parse("10.255.255.1");
@@ -73,6 +79,7 @@ namespace OriCoop.Net
         private bool forceRelay;
         private bool updating;
         private bool disposed;
+        private bool renewing;
         private double lastHostRoom;
         private double lastJoinRoom;
         private double lastKeepAlive;
@@ -183,6 +190,12 @@ namespace OriCoop.Net
                 {
                     if (!ready)
                     {
+                        if (now - lastHostRoom >= RetrySeconds) { SendHostRoom(); lastHostRoom = now; }
+                    }
+                    else if (now - lastServerReceive >= RenewSilenceSeconds)
+                    {
+                        // Stays Ready: direct paths keep the game going while the relay room is renewed.
+                        if (!renewing) { renewing = true; LogState("relay silent " + (now - lastServerReceive).ToString("F0") + " s; asking for room " + roomCode + " again"); }
                         if (now - lastHostRoom >= RetrySeconds) { SendHostRoom(); lastHostRoom = now; }
                     }
                     else if (now - lastKeepAlive >= KeepAliveSeconds) { SendKeepAlive(); lastKeepAlive = now; }
@@ -314,9 +327,17 @@ namespace OriCoop.Net
                     if (ReadU32(data, 3) != nonce) return;
                     string created = ReadCode(data, 7);
                     if (!IsValidCode(created)) return;
+                    string previous = roomCode;
                     roomCode = created;
                     if (!ready) { ready = true; error = null; }
                     lastServerReceive = Now;
+                    if (renewing)
+                    {
+                        renewing = false;
+                        // A different code (older relay, or the old code was taken): the screen and the room server
+                        // read RoomCode and show the new one; guests then need the new code.
+                        LogState(previous == created ? "relay room " + created + " renewed" : "relay room renewed with a new code " + previous + " -> " + created);
+                    }
                     return;
                 case OpJoined:
                     if (hosting || length < 16 || data[9] < 2 || data[9] > 4) return;
@@ -455,10 +476,17 @@ namespace OriCoop.Net
 
         private void SendHostRoom()
         {
-            byte[] packet = new byte[7 + identity.Length];
+            // Only a renewal names a code to reclaim; the first request has none.
+            bool reclaim = ready && IsValidCode(roomCode);
+            byte[] packet = new byte[7 + identity.Length + (reclaim ? 7 : 0)];
             WriteMagicOp(packet, OpHostRoom);
             WriteU32(packet, 3, nonce);
             Buffer.BlockCopy(identity, 0, packet, 7, identity.Length);
+            if (reclaim)
+            {
+                packet[7 + identity.Length] = ReclaimTag;
+                WriteCode(packet, 8 + identity.Length, roomCode);
+            }
             SendRaw(packet, server);
         }
 
