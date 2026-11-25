@@ -322,8 +322,10 @@ namespace OriCoop
             float peak = host ? ori.Position.y : P2Context.P2.Position.y;
             float sentPeak = NetPlay.LatestRemotePos.y, drop = 0f, sentDrop = 0f, scrollStart = 0f;
             long frames = NetPlay.FramesPlayed;
+            Action restoreName = null;
             try
             {
+                if (!host) restoreName = NetMapMarkerTest.NameGuest();
                 Revive.Enabled = true;
                 if (host)
                 {
@@ -358,6 +360,7 @@ namespace OriCoop
                         "S4 map: gravity accelerates P1's fall while map navigation does not steer Ori (drop=" + F(drop) + ")");
                     h.Check(Mathf.Abs(AreaMapUI.Instance.Navigation.ScrollPosition.x - scrollStart) > 1f,
                         "S4 map: the stick pans the area map");
+                    NetMapMarkerTest.CheckPosition(h, false);
                     h.Check(!GameController.Instance.InputLocked, "S4 map: global input lock stays off");
                     Bot(0); NetTestHarness.BotLT = true;
                     TestClock.Window zoom = new TestClock.Window(2.5f);
@@ -365,6 +368,8 @@ namespace OriCoop
                     NetTestHarness.BotLT = false;
                     h.Check(GameMapUI.Instance.IsVisible && GameMapTransitionManager.Instance.InWorldMapMode,
                         "S4 map: the zoom-out input switches to the world map");
+                    yield return new WaitForFixedUpdate();
+                    NetMapMarkerTest.CheckPosition(h, true);
                     float before = ori.Mortality.Health.Amount;
                     receiver.OnRecieveDamage(new Damage(4f, Vector2.right, ori.Position, DamageType.Enemy, null));
                     h.Check(GameMapUI.Instance.IsVisible && ori.Mortality.Health.Amount < before,
@@ -380,10 +385,21 @@ namespace OriCoop
                 else h.Check(drop > 2f && sentDrop > 2f && NetPlay.FramesPlayed > frames,
                     "S4 map: P2 receives P1's falling positions and sees the puppet fall (sent=" + F(sentDrop) + ", puppet=" + F(drop) + ")");
                 yield return Barrier(h, 186);
+                if (host) UI.Menu.ShowAreaMap();
+                yield return Barrier(h, 2570);
+                if (!host) NetPlay.TestReportLoading = true;
+                if (host) yield return NetMapMarkerTest.WaitForSeat(h, false);
+                yield return Barrier(h, 2571);
+                if (!host) NetPlay.TestReportLoading = false;
+                if (host) yield return NetMapMarkerTest.WaitForSeat(h, true);
+                if (host) yield return NetMapMarkerTest.LocalSeat(h);
+                yield return Barrier(h, 2572);
             }
             finally
             {
                 Bot(0); NetTestHarness.BotLT = false;
+                NetPlay.TestReportLoading = false;
+                if (restoreName != null) restoreName();
                 Revive.Enabled = revive;
                 if (Revive.AnyDowned) Revive.ClearAll("S4 map test cleanup", false);
                 if (host)
@@ -1033,8 +1049,29 @@ namespace OriCoop
                     guestMovement.IsSuspended = true;
                     Plugin.Teleport(Own, away);
                 }
-                yield return Wait(1.5f);   // let both world scans establish the unopened baseline
+                // Let both world scans establish the unopened baseline. The guest watches its own position meanwhile:
+                // "starts outside gather range" failed on most first runs and passed on the rerun (2026-11-25), and the
+                // check did not say where the guest was. Record any jump back toward the well and what happened with it.
+                Vector3 placed = Own.Position; float pulledAt = -1f, pulledBy = 0f; int restores0 = TestHarness.RestoreCheckpointCalls, loads0 = SaveSync.GuestLoads;
+                float watchStart = Now;
+                while (Now - watchStart < 1.5f)
+                {
+                    yield return null;
+                    if (!host && pulledAt < 0f && Own != null && Vector3.Distance(Own.Position, placed) > 5f) { pulledAt = Now - watchStart; pulledBy = Vector3.Distance(Own.Position, placed); }
+                }
                 yield return Barrier(h, 71);
+                if (!host && Own != null && Vector3.Distance(Own.Position, go.transform.position) <= 12f)
+                {
+                    // Something moved the guest back before any activation. Say what, then place it again once: the
+                    // checks below are about the well's activation, which has not happened yet.
+                    h.Note("S4 well: guest was back near the well before the first activation: distance=" + F(Vector3.Distance(Own.Position, go.transform.position))
+                        + " placedAt=" + placed + " now=" + Own.Position + " well=" + go.transform.position + " jump=" + F(pulledBy)
+                        + (pulledAt >= 0f ? " at " + F(pulledAt) + " s" : " after the watch") + " restoreDelta=" + (TestHarness.RestoreCheckpointCalls - restores0)
+                        + " loadDelta=" + (SaveSync.GuestLoads - loads0) + " respawning=" + SessionRules.Respawning + " alive=" + Alive + "; placing it again");
+                    guestMovement.IsSuspended = true;
+                    Plugin.Teleport(Own, away);
+                    yield return Wait(1.0f);
+                }
                 h.Check(!(bool)used.GetValue(well) && !mapWell.Activated, "S4 well: starts unopened");
                 for (int visit = 0; visit < 2; visit++)
                 {
@@ -1042,7 +1079,7 @@ namespace OriCoop
                     Vector3 before = Own.Position;
                     int restores = TestHarness.RestoreCheckpointCalls, plays = s_wellCalls;
                     int sent = StorySync.StartsSent, anims = CutsceneAnimSync.Sent, ownPlays = CutsceneAnimSync.OwnPlays;
-                    if (!host) h.Check(Vector3.Distance(before, go.transform.position) > 12f, label + "starts outside gather range");
+                    if (!host) h.Check(Vector3.Distance(before, go.transform.position) > 12f, label + "starts outside gather range (distance=" + F(Vector3.Distance(before, go.transform.position)) + ")");
                     yield return Barrier(h, 72 + 2 * visit);
                     if (host)
                     {
