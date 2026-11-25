@@ -49,6 +49,9 @@ if (Test-Path $summary) {
 # BLOCKED (the suite died or never reached it; other failures listed), ERROR (the script failed, see <log>.err).
 # A MISSED mutation makes the nightly fail. MUTATE_KEEP_MODAL runs leave mode "host" (T-072): with "drop" the guest picks 回到标题, which closes the dialog by itself, so the auto-close this switch turns off never ran. ORICOOP_NET_ONLY (P3 = CUT, WO) skips the earlier net phases.
 $Mutations = @(
+    @{ Name = 'MUTATE_PREVIOUS_MOVEMENT'; Env = @{ ORICOOP_MUTATE_PREVIOUS_MOVEMENT = '1'; ORICOOP_NET_ONLY = 'S4R' }; Script = @('run-nettest.ps1'); Expect = 'S4 a delayed pre-disconnect movement packet leaves the rejoined Ori' }
+    @{ Name = 'MUTATE_QUIT_HOLDS_SEAT'; Env = @{ ORICOOP_MUTATE_QUIT_HOLDS_SEAT = '1' }; Script = @('run-quitseat.ps1'); Expect = 'shutdown_sends_the_device_release_before_goodbye' }
+    @{ Name = 'MUTATE_SKIP_EARLY_SAVE_HELLO'; Env = @{ ORICOOP_MUTATE_SKIP_EARLY_SAVE_HELLO = '1' }; Script = @('run-nettest.ps1', '-Clients', '3', '-CServer', '-SaveHandover'); Expect = 'handover P2 sent its first checkpoint to waiting P3|handover P3 restored exactly one checkpoint from P2' }
     @{ Name = 'MUTATE_NO_LIFECYCLE';    Env = @{ ORICOOP_MUTATE_NO_LIFECYCLE = '1' };    Script = @('run-test.ps1', '-Scenarios', 'title');    Expect = '^title: ' }
     @{ Name = 'MUTATE_KEEP_NET';        Env = @{ ORICOOP_MUTATE_KEEP_NET = '1' };        Script = @('run-test.ps1', '-Scenarios', 'title');    Expect = '^title: ' }
     @{ Name = 'MUTATE_NO_PLATFORMFIX';  Env = @{ ORICOOP_MUTATE_NO_PLATFORMFIX = '1' };  Script = @('run-test.ps1', '-Scenarios', 'platform'); Expect = '^platform: ' }
@@ -89,8 +92,11 @@ $Mutations = @(
     @{ Name = 'MUTATE_LEVER_DROP_HOLD (CUT lever)'; Env = @{ ORICOOP_MUTATE_LEVER_DROP_HOLD = '1'; ORICOOP_PHASES = 'CUT' }; Script = @('run-nettest.ps1'); Expect = '^T-194 guest pulls: the player who pulled walks away from the lever' }   # T-194 (the real lever grab closes CUT)
     @{ Name = 'MUTATE_STONE_RAW_APPLY (CUT map stone)'; Env = @{ ORICOOP_MUTATE_STONE_RAW_APPLY = '1'; ORICOOP_PHASES = 'CUT' }; Script = @('run-nettest.ps1'); Expect = '^T-204 guest activates, story stays local: spirit flame is not locked for the partner' }   # T-204
     @{ Name = 'MUTATE_MAP_DOWNGRADE (W map)'; Env = @{ ORICOOP_MUTATE_MAP_DOWNGRADE = '1'; ORICOOP_PHASES = 'W' }; Script = @('run-nettest.ps1'); Expect = '^W map: a cell explored while a full snapshot was on its way is still explored' }   # T-214
+    @{ Name = 'MUTATE_PICKUP_CLONE_ALIAS (W clone)'; Env = @{ ORICOOP_MUTATE_PICKUP_CLONE_ALIAS = '1'; ORICOOP_PHASES = 'W' }; Script = @('run-nettest.ps1'); Expect = '^W clone: the unloaded registered sibling stays available' }
+    @{ Name = 'MUTATE_PICKUP_CLONE_FORGOTTEN (W clone)'; Env = @{ ORICOOP_MUTATE_PICKUP_CLONE_FORGOTTEN = '1'; ORICOOP_PHASES = 'W' }; Script = @('run-nettest.ps1'); Expect = '^W clone: saved unregistered copy cannot pay again after a native reload' }
     @{ Name = 'MUTATE_PICKUP_GUID_ONLY (W pickups)'; Env = @{ ORICOOP_MUTATE_PICKUP_GUID_ONLY = '1'; ORICOOP_PHASES = 'W' }; Script = @('run-nettest.ps1'); Expect = '^W pickups: two copies of one prefab \(same GUID, two spots\) both count' }   # T-214
     @{ Name = 'MUTATE_CELL_REFILLS_HOST (W cells)'; Env = @{ ORICOOP_MUTATE_CELL_REFILLS_HOST = '1'; ORICOOP_PHASES = 'W' }; Script = @('run-nettest.ps1'); Expect = '^W cells: the guest is refilled by the cells it took' }   # T-214
+    @{ Name = 'MUTATE_CELL_REWARD_LOSER (W cells)'; Env = @{ ORICOOP_MUTATE_CELL_REWARD_LOSER = '1'; ORICOOP_PHASES = 'W' }; Script = @('run-nettest.ps1'); Expect = '^W cell contest: only the host who won refilled' }
     @{ Name = 'S4_NO_HOLD (S4 skew)';   Env = @{ ORICOOP_S4_NO_HOLD = '1'; ORICOOP_S4_SKEW = '0.3' }; Script = @('run-nettest.ps1');          Expect = '^S4 ' }
     @{ Name = 'PHYS_OFF (P)';           Env = @{ ORICOOP_PHYS_OFF = '1' };               Script = @('run-nettest.ps1');                        Expect = '^P\w* ' }
     @{ Name = 'MUTATE_NO_FACING (FACE)'; Env = @{ ORICOOP_MUTATE_NO_FACING = '1'; ORICOOP_PHASES = 'MOVE' }; Script = @('run-nettest.ps1'); Expect = '^FACE after each wall jump' }   # T-199
