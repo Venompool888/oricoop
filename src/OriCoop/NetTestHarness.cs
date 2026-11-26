@@ -1777,6 +1777,9 @@ namespace OriCoop
                 h.Check(SaveSync.Ready, "W save transfer ready");
                 h.Check(WorldSync.CanonicalSelfTest(), "W canonical world hash self-test " + WorldSync.CanonicalSelfTestFailure);
                 h.Check(WorldSync.TestMapCapture(), "W unchanged live map matches native archive and detects edits across the archive");
+                string rollback;
+                bool kept = WorldSync.TestDeferredRollback(out rollback);
+                h.Check(kept, "W rollback while a native scene load defers the snapshot: " + rollback);
                 h.Check(ProgressSync.Ready && ProgressSync.Hash() != 0, "W real progress fields ready; hash=" + ProgressSync.Hash().ToString("X16"));
                 h.Check(ProgressSync.PickupCollector(Own) != null, "W native pickup processor bound to local Sein");
                 if (!host)

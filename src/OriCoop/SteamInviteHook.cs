@@ -32,7 +32,7 @@ namespace OriCoop
         static float s_startedAt;
         static ulong s_retryLobby;
         internal static bool CanRetry { get { return s_retryLobby != 0; } }
-        internal static void ForgetRetry() { s_retryLobby = 0; s_failUntil = 0f; }
+        internal static void ForgetRetry() { s_retryLobby = 0; s_failUntil = 0f; s_startedByInvite = false; }
         internal static void Retry()
         {
             if (!CanRetry) return;
@@ -69,7 +69,10 @@ namespace OriCoop
                 if (!NetPlay.IsHost && NetPlay.UsesSteam)
                 {
                     if (NetPlay.SteamLobby == 0 && !NetPlay.LocalInGameplay() && NativeModeMenu.OnSteamJoinPage)
+                    {
                         NativeModeMenu.RememberSteamInvite(lobby);
+                        if (!s_startedByInvite) TrackJoin();
+                    }
                     return;
                 }
                 if (!InviteReplacesSession)
@@ -100,6 +103,11 @@ namespace OriCoop
         {
             ForgetRetry();
             NetPlay.Begin(false, "steam", target);
+            TrackJoin();
+        }
+
+        static void TrackJoin()
+        {
             s_startedByInvite = NetPlay.Enabled && !NetPlay.IsHost && NetPlay.UsesSteam;
             s_startedAt = Time.realtimeSinceStartup;
             s_partnerSince = 0f;
@@ -150,7 +158,7 @@ namespace OriCoop
                 return;
             }
             s_partnerSince = 0f;
-            if (!NativeModeMenu.OnSteamJoinPage && Time.realtimeSinceStartup - s_startedAt >= GiveUpSeconds)
+            if (Time.realtimeSinceStartup - s_startedAt >= GiveUpSeconds)
             {
                 string problem = NetPlay.Problem;
                 Plugin.Log.LogWarning("net: Steam: invite: gave up joining after " + (int)GiveUpSeconds + " s" +

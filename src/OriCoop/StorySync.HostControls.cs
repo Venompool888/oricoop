@@ -23,6 +23,7 @@ namespace OriCoop
         static float nextControlTick;
         static bool applyingControl;
         internal static int RequestsShown, RequestsSent;
+        internal static bool TestDropControlHeartbeats;
         static readonly FieldInfo registeredSkip = AccessTools.Field(typeof(SkipCutsceneController), "m_skipCutsceneAction");
 
         sealed class SharedControl
@@ -32,6 +33,7 @@ namespace OriCoop
             internal string Key;
             internal Story Run;
             internal float MatchedAt;
+            internal int ConfirmedHost;
             internal bool Closed;
             internal int Requested = int.MinValue;
             internal int SentRequest = int.MinValue;
@@ -126,7 +128,7 @@ namespace OriCoop
             if (!Services.Net.IsHost || !Match(target)) return;
             if (!HostControlsEnabled) page = StoryControls.Native;
             float now = Time.realtimeSinceStartup;
-            if (page == target.Published && (!repeat || now < target.Resend)) return;
+            if (page == target.Published && (!repeat || now < target.Resend || TestDropControlHeartbeats)) return;
             string key = target.Key;
             Services.Net.Send(HostControlMessage, true, delegate(BinaryWriter w) { w.Write((byte)0); w.Write(key); w.Write(page); });
             target.Published = page; target.Resend = now + 1.5f;
@@ -136,11 +138,8 @@ namespace OriCoop
         {
             page = 0;
             if (applyingControl || Services.Net.IsHost || !Online || !Match(target)) return false;
-            float now = Time.realtimeSinceStartup;
-            if (controlStates.TryGet(Services.Net.HostSeat, target.Key, now, out page)) return page != StoryControls.Native;
-            // The native box can open just before the first host packet arrives. A host on an old
-            // version or unable to mirror this action leaves it usable locally after this grace period.
-            return now - target.MatchedAt < StoryControls.Lease;
+            return controlStates.ControlsAction(Services.Net.HostSeat, target.Key, Time.realtimeSinceStartup,
+                target.MatchedAt, ref target.ConfirmedHost, out page);
         }
 
         static bool ShowRequest(SharedControl target, string key, int requested, int current, bool cutscene)

@@ -148,6 +148,8 @@ namespace OriCoop
         static bool ReadAggregate(MoonGuid scene, MoonGuid id, out byte[] bytes)
         {
             string key = Key(scene, id); bytes = null;
+            Blob queued;
+            if (s_deferred.TryGetValue(key, out queued)) { bytes = queued.Bytes; return true; }
             ISerializable live = Find(scene, id);
             if (live != null && !s_bad.Contains(key) && !Excluded(live))
             {
@@ -181,12 +183,65 @@ namespace OriCoop
             string key = Key(scene, id);
             StoreCheckpoint(scene, id, bytes);
             ISerializable live = Find(scene, id);
-            if (live != null && !s_bad.Contains(key) && NetPlay.LocalInGameplay()) ApplyLive(scene, id, bytes);
-            else if (live != null && !s_bad.Contains(key)) s_deferred[key] = MakeBlob(scene, id, bytes, schema, type);
+            ApplyOrDeferLive(scene, id, bytes, schema, type, key, live);
             if (!s_bad.Contains(key)) s_blobs[key] = MakeBlob(scene, id, bytes, schema, type);
             // Not "known": the next scan measures this object again, so a change of mine an incoming batch did not
             // overwrite (DeltaObject keeps it) is still proposed.
             s_known.Remove(key);
+        }
+
+        // Use the real loaded GameController plus the same deferred queue used during its native load.
+        // Stage and restore all temporary in-memory changes within one frame of the isolated game.
+        internal static bool TestDeferredRollback(out string result)
+        {
+            result = "GameController not registered";
+            MoonGuid id = null;
+            foreach (var entry in SaveSceneManager.Master.SaveData)
+                if (entry != null && object.ReferenceEquals(entry.Save, GameController.Instance)) { id = entry.Id; break; }
+            if (id == null) return false;
+            MoonGuid scene = MoonGuid.Empty;
+            string key = Key(scene, id), type = typeof(GameController).FullName;
+            const string item = "e:0d340000123456789abcdef000000001";
+            const byte schema = WorldItems.SchemaController;
+            byte[] native = CaptureBytes(GameController.Instance);
+            var items = WorldItems.Decompose(schema, native);
+            if (items.ContainsKey(item)) { result = "fixture event already exists"; return false; }
+            items[item] = BitConverter.GetBytes(1);
+            byte[] snapshot = WorldItems.Compose(schema, native, items);
+            var saved = Game.Checkpoint.SaveGameData.Master.SaveObjects.ToArray();
+            Blob deferred, knownBlob; ulong knownHash;
+            bool hadDeferred = s_deferred.TryGetValue(key, out deferred), hadBlob = s_blobs.TryGetValue(key, out knownBlob);
+            bool hadHash = s_known.TryGetValue(key, out knownHash), defer = TestDeferApply;
+            try
+            {
+                TestDeferApply = true;
+                s_deferred[key] = MakeBlob(scene, id, snapshot, Meaning.Controller, type);
+                byte[] current;
+                bool readQueue = ReadAggregate(scene, id, out current) && DeltaObject.Same(current, snapshot);
+                var peer = new WorldDeltaPeer(delegate { return AuthoritySource.Current; }, new DeltaGame());
+                var batch = new DeltaBatch { Id = 2, Object = id.ToByteArray(), Scene = scene.ToByteArray(), Type = type, Schema = schema };
+                batch.Ops.Add(new ItemOp(item, BitConverter.GetBytes(2)));
+                peer.OnCommitted(new CommittedEvent { Id = 2, From = 1, Kind = DeltaBatch.Kind, Data = batch.Encode() }, true);
+                peer.BeginSnapshot();
+                byte[] rolled = peer.SnapshotObject(batch.Scene, batch.Object, schema, snapshot);
+                s_deferred[key] = MakeBlob(scene, id, rolled, Meaning.Controller, type);
+                peer.EndSnapshot(1);
+                byte[] value;
+                int queuedValue = WorldItems.Decompose(schema, s_deferred[key].Bytes).TryGetValue(item, out value) ? BitConverter.ToInt32(value, 0) : -1;
+                bool liveChanged = WorldItems.Decompose(schema, CaptureBytes(GameController.Instance)).ContainsKey(item);
+                result = "read pending snapshot=" + readQueue + ", queued event=" + queuedValue + " after batch 2 / watermark 1, native scene modified=" + liveChanged;
+                return readQueue && queuedValue == 2 && !liveChanged;
+            }
+            finally
+            {
+                TestDeferApply = defer;
+                if (hadDeferred) s_deferred[key] = deferred; else s_deferred.Remove(key);
+                if (hadBlob) s_blobs[key] = knownBlob; else s_blobs.Remove(key);
+                if (hadHash) s_known[key] = knownHash; else s_known.Remove(key);
+                Game.Checkpoint.SaveGameData.Master.SaveObjects.Clear();
+                Game.Checkpoint.SaveGameData.Master.SaveObjects.AddRange(saved);
+                if (WorldItems.Decompose(schema, CaptureBytes(GameController.Instance)).ContainsKey(item)) ApplyLive(scene, id, native);
+            }
         }
     }
 }

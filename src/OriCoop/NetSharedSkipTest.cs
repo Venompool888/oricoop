@@ -58,6 +58,14 @@ namespace OriCoop
                 h.Check((host ? StorySync.RequestsShown - shown : StorySync.RequestsSent - sent) == 1,
                     "T258 two member presses produced one skip request");
                 h.Check(box.MessageIndex == 0 && !hidden, "T258 neither PC advanced before host approval");
+                if (host) StorySync.TestDropControlHeartbeats = true;
+                yield return NetCutsceneTest.Barrier(h, 898);
+                float quietUntil = Time.realtimeSinceStartup + 6f;
+                while (Time.realtimeSinceStartup < quietUntil) yield return null;
+                if (!host) Press(input);
+                h.Check(box.MessageIndex == 0 && !hidden, "T258 member cannot advance after six seconds without host heartbeats");
+                yield return NetCutsceneTest.Barrier(h, 899);
+                StorySync.TestDropControlHeartbeats = false;
                 yield return NetCutsceneTest.Barrier(h, 892);
                 if (host) Press(input);
                 yield return Until(() => box.MessageIndex == 1, 5);
@@ -93,6 +101,7 @@ namespace OriCoop
             }
             finally
             {
+                StorySync.TestDropControlHeartbeats = false;
                 if (help != null && help.Visibility != null) help.Visibility.HideMessageScreenImmediately();
                 if (box != null && !hidden) box.HideMessageScreen();
                 UnityEngine.Object.Destroy(go); UnityEngine.Object.Destroy(provider);

@@ -95,7 +95,7 @@ namespace OriCoop
         {
             if (showFriends) { showFriends = false; focus = 0; return; }
             if (inGame) { CloseInGame(); return; }
-            if (OnlineLobby.IsOpen) { NetPlay.End("left Steam room"); OnlineLobby.Close(); NativeModeMenu.OnlineBack(); }
+            if (OnlineLobby.IsOpen) NativeModeMenu.LeaveRoomPage();
             else NativeModeMenu.LeaveSteamRoom();
         }
 

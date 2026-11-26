@@ -70,6 +70,19 @@ namespace OriCoop.Story
             page = entry.Page; return true;
         }
 
+        // Once this host controls a live action, delayed heartbeats cannot grant local input.
+        // The short initial wait still allows an older host that never claims this action.
+        internal bool ControlsAction(int host, string key, float now, float matchedAt, ref int confirmedHost, out int page)
+        {
+            if (confirmedHost != host) confirmedHost = 0;
+            if (TryGet(host, key, now, out page))
+            {
+                confirmedHost = page == Native ? 0 : host;
+                return page != Native;
+            }
+            return confirmedHost != 0 || now - matchedAt < Lease;
+        }
+
         internal void Expire(int host, float now)
         {
             if (authority != host) { Clear(); return; }

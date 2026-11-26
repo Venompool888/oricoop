@@ -824,6 +824,19 @@ namespace OriCoop
             s_changed[key] = Time.realtimeSinceStartup;
         }
 
+        static void ApplyOrDeferLive(MoonGuid scene, MoonGuid id, byte[] bytes, Meaning schema, string type, string key, ISerializable live)
+        {
+            if (live != null && !s_bad.Contains(key) && (!NetPlay.LocalInGameplay() || TestDeferApply))
+            {
+                s_deferred[key] = MakeBlob(scene, id, bytes, schema, type);
+                return;
+            }
+            // An immediate update supersedes a pending one. If the object unloaded, it will
+            // read the already-updated checkpoint when its scene comes back.
+            s_deferred.Remove(key);
+            if (live != null && !s_bad.Contains(key)) ApplyLive(scene, id, bytes);
+        }
+
         static void Apply(MoonGuid scene, MoonGuid id, byte[] bytes, Meaning schema, string type)
         {
             // Rigidbody poses travel through the lease owner. A general world snapshot cannot supersede them.
@@ -893,11 +906,7 @@ namespace OriCoop
             else if (s_storyProgress.StoreInCheckpoint(key, live != null, StorySequenceOf(live) != null,
                 schema == Meaning.Raw && type == World.StoryProgressKeys.StoryType)) StoreCheckpoint(scene, id, bytes);
             else { StoryProgressNotStored++; CoopTrace.Event("story", "sequence.progress.not-stored", "key", key); }
-            if (live != null && !s_bad.Contains(key) && NetPlay.LocalInGameplay() && !TestDeferApply) ApplyLive(scene, id, bytes);
-            else if (live != null && !s_bad.Contains(key))
-            {
-                s_deferred[key] = MakeBlob(scene, id, bytes, schema, type);
-            }
+            ApplyOrDeferLive(scene, id, bytes, schema, type, key, live);
             ulong incoming = CanonicalHash(schema, bytes);
             if (!s_bad.Contains(key)) s_blobs[key] = MakeBlob(scene, id, bytes, schema, type);
             else s_blobs.Remove(key);
