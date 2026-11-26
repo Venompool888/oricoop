@@ -9,11 +9,14 @@ namespace OriCoop
     {
         static IEnumerator LoadReportedSpot(TestHarness h, Vector3 at)
         {
+            // A portal temporarily removes the remote puppet and P2Context.P1 with it. The
+            // local game character survives that transition.
+            SeinCharacter local = Characters.Sein;
             Core.Scenes.Manager.AdditivelyLoadScenesAtPosition(at, true);
-            Plugin.Teleport(Own, at);
+            Plugin.Teleport(local, at);
             float end = Time.realtimeSinceStartup + 20f;
             while (!Core.Scenes.Manager.SceneVisibleAtPosition(at) && Time.realtimeSinceStartup < end) yield return null;
-            Plugin.Teleport(Own, at);
+            Plugin.Teleport(local, at);
             yield return Wait(0.4f);
             // Streaming a distant area briefly despawns and recreates the peer. Wait until both
             // seats can act there before passing the phase barrier.
@@ -43,6 +46,8 @@ namespace OriCoop
         {
             Vector3 at = host ? new Vector3(539.4f, 264.1f) : new Vector3(520.2f, 273.7f);
             yield return LoadReportedSpot(h, at);
+            // In the reported save the successful guest soul link cost 24 of 48 health.
+            Own.Mortality.Health.MaxHealth = 48;
             Own.Mortality.Health.RestoreAllHealth();
             Own.Energy.RestoreAllEnergy();
             yield return Barrier(h, 220);
@@ -89,7 +94,7 @@ namespace OriCoop
                 float end = Time.realtimeSinceStartup + 8f;
                 while (SaveSync.HostSavesAdopted < adopted + 2 && Time.realtimeSinceStartup < end) yield return null;
                 float creator = s_partnerSteps.ContainsKey(223) ? Parse(s_partnerSteps[223].Fingerprint) : -1f;
-                h.Check(SaveSync.HostSavesAdopted >= adopted + 2 && Revive.LinkSeat == 2 && creator > 0
+                h.Check(SaveSync.HostSavesAdopted >= adopted + 2 && Revive.LinkSeat == 2 && Mathf.Abs(creator - 24f) < 0.01f
                     && Revive.DownedOf(1) != null && Mathf.Abs(Revive.DownedOf(1).LinkHealth - creator) < 0.01f,
                     "T248 host adopted new soul link, creator health " + creator);
                 UI.Menu.ShowMenuScreen();
@@ -102,7 +107,7 @@ namespace OriCoop
                     NetTestHarness.BotButtons = P2Input.BTN_Y;
                     yield return Wait(1f);
                     Revive.Downed d = Revive.DownedOf(1);
-                    h.Check(Core.Input.Bash.IsPressed && d != null && d.SelfHold > 0f && d.SelfHold < 2f,
+                    h.Check(Core.Input.Bash.IsPressed && d != null && d.SelfHold > 0.5f && d.SelfHold < 2f,
                         "T248 game reads held Y and counts the first second, progress " + (d == null ? -1 : d.SelfHold));
                     TestClock.Window remaining = new TestClock.Window(3f);
                     while (Revive.DownedOf(1) != null && remaining.Open) yield return null;
