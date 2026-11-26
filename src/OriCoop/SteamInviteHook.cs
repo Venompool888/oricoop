@@ -66,7 +66,12 @@ namespace OriCoop
             if (NetPlay.Enabled)
             {
                 // A Steam join page that is already waiting picks the invite up itself (NetPlay.PumpSteam).
-                if (!NetPlay.IsHost && NetPlay.UsesSteam) return;
+                if (!NetPlay.IsHost && NetPlay.UsesSteam)
+                {
+                    if (NetPlay.SteamLobby == 0 && !NetPlay.LocalInGameplay() && NativeModeMenu.OnSteamJoinPage)
+                        NativeModeMenu.RememberSteamInvite(lobby);
+                    return;
+                }
                 if (!InviteReplacesSession)
                 {
                     Announce(lobby, "online play is already running (" + (NetPlay.IsHost ? "host" : "guest") + " via " + NetPlay.TransportName + ")");
@@ -88,7 +93,7 @@ namespace OriCoop
                 (s_inviter.Length > 0 ? " from " + s_inviter : "") + ")");
             s_announced = 0;
             StartJoin("");   // OpenSteam consumes the new invitation on the next update.
-            if (s_startedByInvite) NativeModeMenu.ShowSteamJoinPage();
+            if (s_startedByInvite) NativeModeMenu.ShowSteamJoinPage(lobby);
         }
 
         static void StartJoin(string target)
@@ -145,7 +150,7 @@ namespace OriCoop
                 return;
             }
             s_partnerSince = 0f;
-            if (Time.realtimeSinceStartup - s_startedAt >= GiveUpSeconds)
+            if (!NativeModeMenu.OnSteamJoinPage && Time.realtimeSinceStartup - s_startedAt >= GiveUpSeconds)
             {
                 string problem = NetPlay.Problem;
                 Plugin.Log.LogWarning("net: Steam: invite: gave up joining after " + (int)GiveUpSeconds + " s" +

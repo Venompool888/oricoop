@@ -24,6 +24,7 @@ namespace OriCoop
 
         static readonly WorldDeltaPeer s_delta = new WorldDeltaPeer(delegate { return AuthoritySource.Current; }, new DeltaGame());
         static bool s_versionLogged;
+        static uint s_reportedWorldWatermark;
         // Test only (the T-168 same-RTT checks, TestHarness.Enabled): batches committed before this time are applied only
         // then, as if the network took that long. Test copies on one PC have an RTT of a few ms, far below the 250 ms
         // scan, so without it every PC would already have the others' changes when it scans and proposes.
@@ -53,7 +54,7 @@ namespace OriCoop
 
         static void ResetDelta()
         {
-            s_delta.Reset(); s_versionLogged = false; s_itemsOff.Clear(); s_testHeld.Clear(); TestHoldBatchesUntil = 0;
+            s_delta.Reset(); s_reportedWorldWatermark = 0; s_versionLogged = false; s_itemsOff.Clear(); s_testHeld.Clear(); TestHoldBatchesUntil = 0;
             // A guest waits for the host's snapshot (s_awaitSnapshot). The host's own save is the snapshot: batches that
             // reach it before it can take world state (a C-server room replays up to 4096 old ones when this PC rejoins)
             // are older than that save and are dropped once it is ready (HostReady).
@@ -69,6 +70,17 @@ namespace OriCoop
             foreach (CommittedEvent e in held)
                 try { s_delta.OnCommitted(e, SaveSync.Ready); }
                 catch (Exception ex) { Plugin.Log.LogWarning("net: world item batch " + e.Id + " from P" + e.From + " failed: " + ex.Message); }
+        }
+
+        // Ride the existing digest cadence. An older arbiter treats this optional receipt as an
+        // ordinary, unused event kind. Peers that do not report still get the full replay.
+        static void ReportAppliedWorld()
+        {
+            uint watermark = s_delta.CoveredWatermark;
+            IAuthority authority = AuthoritySource.Current;
+            if (watermark <= s_reportedWorldWatermark || authority == null || authority.Mode == AuthorityMode.None) return;
+            authority.Propose(Arbiter.WorldWatermarkKind, "w:applied", BitConverter.GetBytes(watermark), false, false);
+            s_reportedWorldWatermark = watermark;
         }
 
         static bool ItemsOff(string key, string type, Exception e)
@@ -139,7 +151,15 @@ namespace OriCoop
             ISerializable live = Find(scene, id);
             if (live != null && !s_bad.Contains(key) && !Excluded(live))
             {
-                try { bytes = CaptureBytes(live); return true; }
+                try
+                {
+                    GameWorld map = live as GameWorld;
+                    Blob previous;
+                    if (map != null && s_blobs.TryGetValue(key, out previous) && previous.Schema == Meaning.Map &&
+                        MapMatches(map, previous.Bytes)) bytes = previous.Bytes;
+                    else bytes = CaptureBytes(live);
+                    return true;
+                }
                 catch (Exception e) { Disable(key, live, e); return false; }
             }
             Blob known;
