@@ -37,6 +37,48 @@ namespace OriCoop
             while (Time.realtimeSinceStartup < end) { KeepAlive(); yield return null; }
         }
 
+        // #424: whether the stone lies still on this PC, by the pacer's own thresholds with margin: within half of
+        // PositionEpsilon / RotationEpsilon of where it lay when the quiet began and, where this PC simulates it, under half
+        // of SpeedEpsilon / AngularEpsilon. Measured here, not by the pacer, so the check does not trust what it checks.
+        // (Round 3: comparing one frame with the next called a stone still that crept at 0.2-0.4 a second at 160 fps.)
+        sealed class RestWatch
+        {
+            readonly PushPullBlock block; readonly Rigidbody body;
+            Vector3 anchor; float anchorRot;
+            public float QuietSince;
+            public RestWatch(PushPullBlock b)
+            {
+                block = b; body = b.GetComponent<Rigidbody>();
+                anchor = b.Position; anchorRot = b.transform.eulerAngles.z; QuietSince = Time.realtimeSinceStartup;
+            }
+            public float QuietFor { get { return Time.realtimeSinceStartup - QuietSince; } }
+            public void Step()
+            {
+                Vector3 now = block.Position; float rot = block.transform.eulerAngles.z;
+                bool fast = body != null && !body.isKinematic && (Mathf.Abs(body.velocity.x) > StoneSendPacer.SpeedEpsilon * 0.5f
+                    || Mathf.Abs(body.velocity.y) > StoneSendPacer.SpeedEpsilon * 0.5f || Mathf.Abs(body.angularVelocity.z) > StoneSendPacer.AngularEpsilon * 0.5f);
+                if (fast || Mathf.Max(Mathf.Abs(now.x - anchor.x), Mathf.Abs(now.y - anchor.y)) > StoneSendPacer.PositionEpsilon * 0.5f
+                    || Mathf.Abs(Mathf.DeltaAngle(anchorRot, rot)) > StoneSendPacer.RotationEpsilon * 0.5f)
+                { QuietSince = Time.realtimeSinceStartup; anchor = now; anchorRot = rot; }
+            }
+        }
+
+        // Waits until the stone has lain still for `still` real seconds, at most `limit`; waited[0] = how long it took,
+        // waited[1] = 1 when it came to rest.
+        static IEnumerator WaitAtRest(PushPullBlock block, float still, float limit, float[] waited)
+        {
+            RestWatch watch = new RestWatch(block);
+            float began = Time.realtimeSinceStartup;
+            waited[1] = 0f;
+            while (Time.realtimeSinceStartup - began < limit)
+            {
+                KeepAlive(); yield return null;
+                watch.Step();
+                if (watch.QuietFor >= still) { waited[1] = 1f; break; }
+            }
+            waited[0] = Time.realtimeSinceStartup - began;
+        }
+
         // T-226: a push whose distance is checked lasts this much game (physics) time, capped in real time. A busy machine
         // runs fewer physics steps per real second (Unity drops game time when a frame takes too long), so a push timed
         // in real seconds moved the stone less and missed the distance threshold (PB, PF). Returns the real seconds used.
@@ -743,6 +785,68 @@ namespace OriCoop
                 h.Check(back <= 1f && snaps == 0, "PF push " + (k + 1) + " (" + whose + "): the stone never jumps back on this PC (largest step back " + F(back) + ", snaps " + snaps + ")");
                 h.Check(Agree(block, partner, out detail), "PF after push " + (k + 1) + " the stone is in the same place on both PCs (" + detail + ")");
                 if (pusher) h.Check(travel >= 1.5f, "PF push " + (k + 1) + " moved the stone (" + F(travel) + ")");
+                if (pusher && travel < 1.5f) Note(h, "PF push " + (k + 1) + " short", block);   // #424 round 3: push 2 once moved 0.00
+            }
+            // #424: the stone lies still after the pushes. Its owner sends a heartbeat (2 a second, after a 0.5 s burst
+            // when it stops), not 20 states a second; the partner still hears it and both PCs agree where it lies.
+            // Rounds 2-5 on the test PC: the stone does not always lie still. Where it stops on a slight slope it creeps
+            // (0.05 every 2 s, stop and go, nobody pushing), and states for a stone that moves are right. So the check
+            // counts only the states sent while the stone, measured here, has been still for longer than the settle burst:
+            // those may be heartbeats only, one per Heartbeat seconds of each still stretch plus one (a creeping stone is
+            // still in short stretches). It watches until it has 2 s of such stillness (at most 12 s).
+            float[] rest = new float[2];
+            yield return WaitAtRest(block, StoneSendPacer.Settle + 0.2f, 8f, rest);
+            h.Note("PF stone came to rest after " + F(rest[0]) + " s" + (rest[1] > 0f ? "" : " (still moving at the limit)"));
+            yield return Barrier(h, 252, block);
+            PushBlockSync.St idleState = PushBlockSync.StateOf(block);
+            DynamicLease idleLease = DynamicLease.For(idleState.Key);
+            bool idleOwner = PushBlockSync.IsLocalOwner(block);
+            int idleSentBefore = idleState.Sent, sentSeen = idleState.Sent, quietSends = 0, stirs = 0;
+            int pushOutsBefore = PushBlockSync.PushOuts, puppetPushOutsBefore = PushBlockSync.PuppetPushOuts;
+            float idleHeardBefore = idleLease.ReceivedAt, quietTime = 0f, stretch = 0f, idleBegan = Time.realtimeSinceStartup, lastFrame = idleBegan;
+            int allowed = 0, stretches = 0; bool wasSettled = false;
+            idleState.Pacer.ResetStats();
+            Vector3 idleFrom = block.Position;
+            RestWatch idleWatch = new RestWatch(block);
+            idleWatch.QuietSince -= StoneSendPacer.Settle + 0.2f;   // it has just lain still that long (WaitAtRest)
+            while (Time.realtimeSinceStartup - idleBegan < 12f && quietTime < 2f)
+            {
+                KeepAlive(); yield return null;
+                float wasQuiet = idleWatch.QuietSince;
+                idleWatch.Step();
+                if (idleWatch.QuietSince != wasQuiet) stirs++;
+                float nowT = Time.realtimeSinceStartup, dt = nowT - lastFrame; lastFrame = nowT;
+                int sentNow = idleState.Sent;
+                bool settled = idleWatch.QuietFor > StoneSendPacer.Settle + 0.1f;
+                if (settled)
+                {
+                    if (!wasSettled) { stretches++; stretch = 0f; allowed++; }
+                    int before = Mathf.FloorToInt(stretch / StoneSendPacer.Heartbeat);
+                    stretch += dt; quietTime += dt; quietSends += sentNow - sentSeen;
+                    allowed += Mathf.FloorToInt(stretch / StoneSendPacer.Heartbeat) - before;
+                }
+                wasSettled = settled; sentSeen = sentNow;
+            }
+            int idleSent = idleState.Sent - idleSentBefore;
+            string idleWhy = quietSends + " while still for " + F(quietTime) + " s in " + stretches + " stretches (allowed " + allowed + "), " + idleSent + " in all over "
+                + F(Time.realtimeSinceStartup - idleBegan) + " s, the stone moved " + stirs + " times, drift " + F((block.Position - idleFrom).magnitude)
+                + "; " + idleState.Pacer.Why() + "; fps " + F(1f / Mathf.Max(Time.smoothDeltaTime, 1e-4f))
+                + ", interacting " + (Time.realtimeSinceStartup < idleState.InteractionUntil)
+                + ", push-outs " + (PushBlockSync.PushOuts - pushOutsBefore) + "/" + (PushBlockSync.PuppetPushOuts - puppetPushOutsBefore)
+                + ", " + PushBlockSync.GripInfo(block);
+            if (idleOwner) h.Note("PF stone at rest: " + idleWhy);
+            if (stirs > 0) Note(h, "PF stone moved while at rest", block);
+            bool idleOwnerAfter = PushBlockSync.IsLocalOwner(block);
+            yield return Barrier(h, 253, block);
+            if (s_partnerSteps.TryGetValue(253, out partner))
+            {
+                if (idleOwner && idleOwnerAfter && quietTime < 1f)
+                    h.Check(false, "PF setup: the stone lay still on its owner's PC for 1 s of the 12 s watched (" + idleWhy + ")");
+                else if (idleOwner && idleOwnerAfter)
+                    h.Check(quietSends <= allowed, "PF the owner of a stone at rest sends a heartbeat, not 20 states a second (" + idleWhy + ")");
+                else if (!idleOwner && !idleOwnerAfter && idleLease.Owner != 0)
+                    h.Check(idleLease.ReceivedAt > idleHeardBefore, "PF the partner still hears the owner of a stone at rest (heartbeat)");
+                h.Check(Agree(block, partner, out detail), "PF the stone at rest is in the same place on both PCs (" + detail + ")");
             }
             yield return Barrier(h, 250, block);
             WatchStart(block);
