@@ -198,6 +198,20 @@ namespace OriCoop
 
         public static St StateOf(PushPullBlock b) { return b == null ? null : InstOf(b).St; }
         public static bool IsLocalOwner(PushPullBlock b) { return b != null && LocalOwns(InstOf(b).St) && Simulates(InstOf(b).St); }
+        // #424 test note: who holds the stone here and which friction its colliders have (a stone left on the moving
+        // material creeps on a slight slope).
+        internal static string GripInfo(PushPullBlock b)
+        {
+            if (b == null) return "no stone";
+            Inst i; int holders = s_inst.TryGetValue(b, out i) ? i.Ignored.Count : -1;
+            Collider[] cols = s_colliders(b);
+            PhysicMaterial m = null;
+            if (cols != null) foreach (Collider c in cols) if (c != null && c.enabled) { m = c.sharedMaterial; break; }
+            string which = m == null ? "none" : ReferenceEquals(m, b.PushPullMaterialMoving) ? "moving" : ReferenceEquals(m, b.PushPullMaterial) ? "resting" : "other";
+            return "holders " + holders + ", material " + which + (m == null ? "" : " (" + m.name + ", friction " + m.staticFriction.ToString("0.00") + "/" + m.dynamicFriction.ToString("0.00") + ")")
+                + ", grabbed " + b.IsGrabbed;
+        }
+
         public static bool Ignores(PushPullBlock b, PlatformMovement pm) { Inst i; return b != null && s_inst.TryGetValue(b, out i) && i.Ignored.Contains(pm); }
 
         static void SendState(PushPullBlock b, St st)
