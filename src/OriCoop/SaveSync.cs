@@ -16,9 +16,21 @@ namespace OriCoop
     // 10: checkpoint bytes and an informational live position; 11: guest loaded and joined the host.
     public static class SaveSync
     {
-        static bool s_started, s_loading, s_disabled, s_restartFinished, s_restoreFinished, s_hostAdopt;
+        static bool s_started, s_loading, s_disabled, s_restartFinished, s_restoreFinished, s_hostAdopt, s_awaitingRestartFade, s_hostRestoringCheckpoint;
         static bool s_joined;   // T-142: this guest finished its join load in this session; later loads are host checkpoints
+        static int s_expectingWipeHost;
         static GuestCheckpoints s_checkpoints;
+
+        internal static bool IsReloading
+        {
+            get { return s_loading || s_hostAdopt || s_hostRestoringCheckpoint || s_expectingWipeHost != 0 || (!Services.Net.IsHost && !Ready); }
+        }
+
+        internal static void NoteHostCheckpointRestore()
+        {
+            if (Services.Net.Enabled && Services.Net.Connected && Services.Net.IsHost && s_started && !s_disabled && !s_hostAdopt)
+                s_hostRestoringCheckpoint = true;
+        }
         static readonly SeatReadiness s_guests = new SeatReadiness();
         static readonly HostPromotion s_promotion = new HostPromotion();
         static byte[] s_hostAdoptBytes;
@@ -67,6 +79,7 @@ namespace OriCoop
             Services.Net.SessionEnded += Reset;
             Services.Net.PlayerLeft += delegate(int seat)
             {
+                if (seat == s_expectingWipeHost) s_expectingWipeHost = 0;
                 s_guests.Leave(seat);
                 if (Services.Net.IsHost) UpdateHostReady();
             };
@@ -75,7 +88,8 @@ namespace OriCoop
 
         static void Reset()
         {
-            Ready = s_started = s_loading = s_disabled = s_hostAdopt = s_joined = false;
+            Ready = s_started = s_loading = s_disabled = s_hostAdopt = s_joined = s_hostRestoringCheckpoint = false;
+            s_expectingWipeHost = 0;
             s_guests.Clear();
             s_promotion.Reset();
             s_hostAdoptBytes = null;
@@ -85,7 +99,8 @@ namespace OriCoop
             s_pendingSkillSave = null;
             s_loadWatch = null;
             HaveCheckpointPosition = false;
-            s_restartFinished = s_restoreFinished = JoinedHost = false;
+            s_restartFinished = s_restoreFinished = s_awaitingRestartFade = JoinedHost = false;
+            DetachFadeCallback();
             GuestJoinDistance = GuestJoinElapsed = float.PositiveInfinity;
         }
 
@@ -169,6 +184,15 @@ namespace OriCoop
             {
                 if (s_loadWatch != null && s_loadWatch.ElapsedMilliseconds > 60000)
                 { Disable("native save-load timeout", new TimeoutException("restart/restore did not finish")); return; }
+                float elapsed = s_loadWatch != null ? s_loadWatch.ElapsedMilliseconds / 1000f : Services.Clock.RealTime - s_joinStartedAt;
+                bool fading = UI.Fader != null && UI.Fader.IsFadingIn();
+                if (OriCoop.Saves.LoadRestart.FallbackDue(s_loading, s_disabled, s_awaitingRestartFade, fading, elapsed))
+                {
+                    Services.Log.Warn("net: checkpoint reload fade interrupted (fader="
+                        + (UI.Fader == null ? "null" : UI.Fader.CurrentState.ToString())
+                        + ", elapsed=" + elapsed.ToString("F2") + "s); starting native restart directly");
+                    BeginRestart();
+                }
                 if (s_restartFinished && s_loadingBytes != null) LoadAfterRestart();
                 if (s_restoreFinished) FinishGuestRestore();
                 return;
@@ -180,6 +204,7 @@ namespace OriCoop
                 s_hostAdoptBytes = null;
                 s_loading = true;
                 s_restartFinished = s_restoreFinished = false;
+                s_awaitingRestartFade = true;
                 s_joinStartedAt = Services.Clock.RealTime;
                 s_loadWatch = Stopwatch.StartNew();
                 if (!Services.Net.IsHost) SavesHost.Current.HoldOwnSkillTree(s_joined);
@@ -188,15 +213,24 @@ namespace OriCoop
                     Plugin.DespawnNow(s_hostAdopt ? "adopting partner progress" : "online checkpoint transfer");
                     // ReturnToTitleScreenAction uses RestartGame and RestartingCleanupNextFrame:
                     // unload scenes, remove gameplay objects, and reset the scheduler once.
-                    UI.Fader.Fade(0.25f, 0.1f, 0.25f, BeginRestart, null);
+                    if (UI.Fader != null) UI.Fader.Fade(0.25f, 0.1f, 0.25f, BeginRestart, null);
+                    else BeginRestart();
                 }
                 catch (Exception e) { Disable("checkpoint load", e); }
             }
         }
 
+        static void DetachFadeCallback()
+        {
+            if (UI.Fader != null && UI.Fader.OnFadeInEvent != null)
+                UI.Fader.OnFadeInEvent = (Action)Delegate.RemoveAll(UI.Fader.OnFadeInEvent, (Action)BeginRestart);
+        }
+
         static void BeginRestart()
         {
-            if (!Services.Net.Connected || !s_loading || s_disabled) return;
+            if (!Services.Net.Connected || !s_loading || s_disabled || !s_awaitingRestartFade) return;
+            s_awaitingRestartFade = false;
+            DetachFadeCallback();
             try { GameController.Instance.RestartGame(); }
             catch (Exception e) { Disable("native restart", e); }
         }
@@ -299,6 +333,7 @@ namespace OriCoop
         // Clear readiness before sending so LoadedMessage requests a fresh world/progress snapshot.
         public static void PushCheckpointNow()
         {
+            s_hostRestoringCheckpoint = false;
             if (!Services.Net.Enabled || !Services.Net.Connected || !Services.Net.IsHost || !s_started || s_disabled) return;
             ProgressSync.RestoreHostSkills();
             ResetGuests();
@@ -417,7 +452,12 @@ namespace OriCoop
         {
             // BothDown and the subsequent checkpoint are reliable and ordered from the same host.
             // A seat still waiting for its first transfer joins normally, even if the room just wiped.
-            if (s_joined && !Services.Net.IsHost) s_checkpoints.ExpectWipe();
+            if (s_joined && !Services.Net.IsHost)
+            {
+                s_expectingWipeHost = Services.Net.Sender;
+                s_checkpoints.ExpectWipe();
+                EnemySync.OnCheckpointRestore("ExpectWipeCheckpoint");
+            }
         }
 
         internal static void ExpectCheckpointSkills(Story.SkillRecord record) { s_checkpoints.ExpectSkills(Services.Net.Sender, record); }
@@ -425,12 +465,14 @@ namespace OriCoop
 
         static byte[] ReceiveCheckpoint(SavePosition position, byte[] bytes)
         {
+            s_expectingWipeHost = 0;
             s_hostCheckpointBytes = SeatSkillSync.ForLoad(bytes, "checkpoint transfer");
             HaveCheckpointPosition = position.HasPosition;
             HostCheckpointPosition = new Vector3(position.X, position.Y, position.Z);
             if (CoopSaves.CommitsReceived == 0) CheckpointsBeforeCommit++;
             if (CopySlotAtCheckpoint == -2) CopySlotAtCheckpoint = CoopSaves.SessionSlot;
             Ready = false; JoinedHost = false;
+            EnemySync.OnCheckpointRestore("ReceiveCheckpoint");
             Services.Log.Info("net: received checkpoint " + s_hostCheckpointBytes.Length + " bytes; waiting for gameplay load path");
             return s_hostCheckpointBytes;
         }
@@ -496,6 +538,7 @@ namespace OriCoop
                 // new) host's checkpoint. Marked sent and ready like the others, it waited for the old host for ever.
                 if (s_mutatePromoteAllReady) foreach (int seat in seats) s_guests.JoinReady(seat);
                 else s_guests.Promote(seats);
+                s_expectingWipeHost = 0;
                 Ready = true;
                 Services.Log.Info("net: this guest is now the host; " + seats.Length + " remote seat(s)"
                     + (s_guests.HasUnsent ? ", at least one still waits for its first save: sending this host's checkpoint" : ", all already in the world"));
@@ -516,7 +559,12 @@ namespace OriCoop
         static void Disable(string item, Exception e)
         {
             // Do not invent an alternate serializer/load path if the game's API fails.
-            s_disabled = true; Ready = false;
+            s_disabled = true;
+            s_loading = s_restartFinished = s_restoreFinished = s_hostAdopt = s_awaitingRestartFade = s_hostRestoringCheckpoint = false;
+            s_expectingWipeHost = 0;
+            s_loadingBytes = s_titleLoadBytes = null;
+            Ready = false;
+            DetachFadeCallback();
             Services.Log.Warn("net: SaveSync DISABLED (" + item + "): " + e);
         }
 
@@ -531,10 +579,12 @@ namespace OriCoop
             static void Postfix()
             {
                 s_pendingSkillSave = null;
+                s_hostRestoringCheckpoint = false;
                 if (!Services.Net.Connected || (Services.Net.IsHost && !s_hostAdopt) || !s_loading || s_disabled) return;
                 if (Services.Net.IsHost)
                 {
-                    s_loading = s_restartFinished = s_restoreFinished = false; s_hostAdopt = false;
+                    s_loading = s_restartFinished = s_restoreFinished = s_awaitingRestartFade = false; s_hostAdopt = false;
+                    DetachFadeCallback();
                     s_adoptedAt = Services.Clock.RealTime;
                     Services.Log.Info("net: host loaded the partner's progress in " + (s_loadWatch == null ? 0 : s_loadWatch.ElapsedMilliseconds) + " ms; sein="
                         + (Characters.Sein == null ? "null" : Characters.Sein.Position.ToString()) + " p1=" + (P2Context.P1 == null ? "null" : "set"));
@@ -564,7 +614,7 @@ namespace OriCoop
         static class ReloadGameplayGate
         {
             static void Postfix(ref bool __result)
-            { if (Services.Net.Enabled && (!Services.Net.IsHost || s_hostAdopt) && s_loading) __result = false; }
+            { if (Services.Net.Enabled && (!Services.Net.IsHost || s_hostAdopt) && s_loading && !s_disabled) __result = false; }
         }
 
         [HarmonyPatch(typeof(GameController), "RestartingCleanupNextFrame")]

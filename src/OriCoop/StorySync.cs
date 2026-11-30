@@ -107,6 +107,40 @@ namespace OriCoop
             foreach (CutsceneController controller in LocalOnlyControllers) if (controller != null && controller.CurrentState != null) return true;
             return false;
         }
+        static int s_timelineCheckFrame = -1;
+        static bool s_timelineActiveCached;
+        static float s_timelineActiveSince = -1f;
+        static bool ActiveNativeTimeline()
+        {
+            int frame = Time.frameCount;
+            if (frame == s_timelineCheckFrame) return s_timelineActiveCached;
+            s_timelineCheckFrame = frame;
+            bool active = false;
+            foreach (MasterTimelineSequence timeline in UnityEngine.Object.FindObjectsOfType<MasterTimelineSequence>())
+            {
+                AnimatorDriver driver = timeline != null ? timeline.AnimatorDriver : null;
+                if (NativeTimelineRule.IsActive(timeline != null, timeline != null && timeline.enabled,
+                    timeline != null && timeline.gameObject.activeInHierarchy, timeline != null && timeline.IsLooping,
+                    timeline != null ? timeline.Duration : 0f, driver != null && driver.IsPlaying,
+                    driver != null ? driver.Speed : 0f, driver != null ? driver.CurrentTime : 0f))
+                {
+                    active = true;
+                    break;
+                }
+            }
+            s_timelineActiveCached = active;
+            float now = Time.realtimeSinceStartup;
+            if (!active) s_timelineActiveSince = -1f;
+            else if (s_timelineActiveSince < 0f) s_timelineActiveSince = now;
+            return active;
+        }
+        static bool ActiveLocalStoryText()
+        {
+            foreach (KeyValuePair<ShowStoryTextAction, bool> pair in StoryTexts)
+                if (!pair.Value && pair.Key != null && pair.Key.IsPerforming) return true;
+            return false;
+        }
+
         // T-177: a story sequence or controller this PC runs (its own, a mirror, a local-only replay) is still going.
         // While it is, LockInputByAction may be that story's own "Lock player input" (CutsceneGuard, StoryLockRepair).
         public static bool StorySequenceRunning()
@@ -116,6 +150,7 @@ namespace OriCoop
             foreach (ActionSequence sequence in OwnedSequences) if (sequence != null && sequence.IsRunning) return true;
             foreach (CutsceneController controller in OwnedControllers) if (controller != null && controller.CurrentState != null) return true;
             foreach (ActionSequence sequence in LocalOnly) if (sequence != null && sequence.IsRunning) return true;
+            if (ActiveNativeTimeline() || ActiveLocalStoryText()) return true;
             return false;
         }
         // Test only (NetKuroTest chain): mirror cleanups that found takeover state left over from an earlier cutscene.
@@ -213,7 +248,12 @@ namespace OriCoop
         static ActionSequence s_inputSequence;
         internal static void ForgetInputLocks() { InputLocks.Clear(); }
         static readonly Predicate<LockPlayerInputAction> ActiveTimer = action => action != null && action.gameObject.activeInHierarchy;
-        internal static bool TimedInputRunning() { return InputLocks.TimerRunning(ActiveTimer); }
+        internal static bool TimedInputRunning()
+        {
+            if (InputLocks.TimerRunning(ActiveTimer)) return true;
+            return ActiveNativeTimeline() && s_timelineActiveSince >= 0f
+                && Time.realtimeSinceStartup - s_timelineActiveSince < StoryLockRepair.ActiveTimelineLongest;
+        }
         static readonly HashSet<PauseGameAction> OwnedPauses = new HashSet<PauseGameAction>();
         static readonly Dictionary<ShowStoryTextAction, bool> StoryTexts = new Dictionary<ShowStoryTextAction, bool>();
         static readonly FieldInfo StoryMessageBox = AccessTools.Field(typeof(ShowStoryTextAction), "m_messageBox");
@@ -415,7 +455,9 @@ namespace OriCoop
             StoryTexts.Clear(); ForgetInputLocks();
             MirrorStartsLog.Clear(); WindowStarts.Clear(); WindowMirrors.Clear();
             LocalOnly.Clear(); LocalOnlyControllers.Clear(); LocalWellSequences.Clear();
+            s_preloadRetries.Clear();
             s_mirroring = false;
+            s_timelineCheckFrame = -1; s_timelineActiveCached = false; s_timelineActiveSince = -1f;
             // Tokens remain monotonic so a delayed end can never release a new story in this process.
         }
         static void CaptureNative()
@@ -581,6 +623,7 @@ namespace OriCoop
             if (story.RecoversDowned) story.DownAtStart = Revive.LocalStoryDowns();
             LastStoryActivity = Time.realtimeSinceStartup;
             story.SawLock = NativeLocked(); Ledger.TrackLocal(story, Services.Net.IsHost);
+            EnemySync.ReleasePartnerPins();
             story.LastTakeover = LastTakeoverIndex(story.Sequence);
             Services.Net.Send(StartMessage, true, delegate(BinaryWriter w) {
                 StoryWire.WriteStart(w, new StoryStart { Token = story.Token, Kind = story.Kind,
@@ -620,6 +663,7 @@ namespace OriCoop
                 foreach (ulong token in superseded) SendEnd(token);
             }
             Ledger.TrackRemote(story, Services.Net.IsHost, Time.realtimeSinceStartup);
+            EnemySync.ReleasePartnerPins();
             StoryHost.Current.Rebroadcast(r);
             story.DownAtStart = Revive.LocalStoryDowns();
             // TestResolveDelay (tests): the mirror cannot start before the delay, as during a scene load.
@@ -1086,10 +1130,12 @@ namespace OriCoop
                     + " mirrored=" + StartsMirrored + " cachedIds=" + Classification.Count + " watching=" + Watching);
             }
             if (!Online) { if (StoryActive) Reset(); return; }
+            if (RealStories > 0 && EnemySync.KeptScenes > 0) EnemySync.ReleasePartnerPins();
             TickControls();
             float now = Time.realtimeSinceStartup; bool locked = NativeLocked();
+            bool activeTimeline = ActiveNativeTimeline() || ActiveLocalStoryText();
             List<ulong> expiredAccepted = new List<ulong>();
-            foreach (KeyValuePair<ulong, Story> pair in Accepted) if (now - pair.Value.Began >= 60f) expiredAccepted.Add(pair.Key);
+            foreach (KeyValuePair<ulong, Story> pair in Accepted) if (now - pair.Value.Began >= StoryLedger<Story>.ActiveTimelineTimeout) expiredAccepted.Add(pair.Key);
             foreach (ulong token in expiredAccepted) Accepted.Remove(token);
             if (Remote.Count > 0)
             {
@@ -1106,20 +1152,22 @@ namespace OriCoop
             foreach (Story story in Local.Values)
             {
                 if (locked) story.SawLock = true;
+                if (activeTimeline) story.SawTimeline = true;
                 bool running = SequenceRunning(story);
                 bool ahead = story.PlayedContinuation != null && story.PlayedContinuation.IsRunning
                     || !MutateEndsOnGap && StoryLedger<Story>.TakeoverAhead(running, running ? story.Sequence.Index : 0, story.LastTakeover);
                 // The normal unlock can precede the last native action. An end carrying a rescue must
                 // wait for that tail, including when the downed seat is local to the story starter.
-                if (StoryLedger<Story>.LocalEnded(story, locked, running, ahead || (story.RecoversDowned && Revive.AnyDowned), now)) ended.Add(TokenKey(story.Sender, story.Token));
+                if (StoryLedger<Story>.LocalEnded(story, locked, running, ahead || (story.RecoversDowned && Revive.AnyDowned), activeTimeline, now))
+                    ended.Add(TokenKey(story.Sender, story.Token));
             }
-            foreach (ulong token in ended) SendEnd(token, now - Local[token].Began < 60f);
+            foreach (ulong token in ended) SendEnd(token, !StoryLedger<Story>.TimedOut(Local[token], activeTimeline, now));
             ended.Clear();
             List<ulong> finished = new List<ulong>();
             foreach (Story story in Remote.Values)
             {
                 PlayMissedContinuation(story);
-                bool running = !(now - story.Began >= 60f) && story.EndAt >= 0
+                bool running = now - story.Began < StoryLedger<Story>.ActiveTimelineTimeout && story.EndAt >= 0
                     && MirrorRunning(story);
                 if (StoryLedger<Story>.RemoteFinished(story, running, now))
                 { finished.Add(TokenKey(story.Sender, story.Token)); continue; }
@@ -1171,7 +1219,7 @@ namespace OriCoop
             foreach (ulong token in finished)
             {
                 Story story = Remote[token];
-                bool completed = story.Recovery != null && now - story.Began < 60f
+                bool completed = story.Recovery != null && now - story.Began < StoryLedger<Story>.ActiveTimelineTimeout
                     && !MirrorRunning(story);
                 EndRemote(token, true, completed);
             }
@@ -1536,6 +1584,81 @@ namespace OriCoop
                 return !Services.Net.Enabled || (collider != null && !PuppetCall && !StoryHost.Current.IsPuppetComponent(collider));
             }
         }
+        const float PreloadRetryCooldown = 0.25f;
+        const int MaxPreloadRetries = 8;
+        public static int TimelinePreloadRetries;
+        static readonly FieldInfo PreloadedScenesField = AccessTools.Field(typeof(MasterTimelineSequence), "m_preloadedScenes");
+        struct PreloadRetryKey : IEquatable<PreloadRetryKey>
+        {
+            public readonly int TimelineId;
+            public readonly MoonGuid SceneGuid;
+            public PreloadRetryKey(int timelineId, MoonGuid sceneGuid) { TimelineId = timelineId; SceneGuid = sceneGuid; }
+            public bool Equals(PreloadRetryKey other) { return TimelineId == other.TimelineId && SceneGuid == other.SceneGuid; }
+            public override bool Equals(object obj) { return obj is PreloadRetryKey && Equals((PreloadRetryKey)obj); }
+            public override int GetHashCode() { return (TimelineId * 397) ^ (SceneGuid != null ? SceneGuid.GetHashCode() : 0); }
+        }
+        struct PreloadRetryState { public float LastAt; public int Count; }
+        static readonly Dictionary<PreloadRetryKey, PreloadRetryState> s_preloadRetries = new Dictionary<PreloadRetryKey, PreloadRetryState>();
+
+        static bool TimelineSceneLoadedOrLoading(ScenesManager scenes, MoonGuid guid)
+        {
+            if (scenes == null || scenes.ActiveScenes == null) return false;
+            for (int i = 0; i < scenes.ActiveScenes.Count; i++)
+            {
+                SceneManagerScene active = scenes.ActiveScenes[i];
+                if (active == null || active.MetaData == null || active.MetaData.SceneMoonGuid != guid) continue;
+                if (active.CurrentState != SceneManagerScene.State.LoadingCancelled) return true;
+            }
+            return false;
+        }
+
+        // T-264: An instant scene load (e.g. Revive.Escape bringing teammates after a mirror already started
+        // MasterTimelineSequence) calls MarkLoadingScenesAsCancel(), leaving m_preloadedScenes marked even though
+        // the preloaded cutscene scene was cancelled. Clear stale preload entries inside the preload window once
+        // streaming resumes so SampleValue re-preloads immediately instead of waiting until StartTime.
+        [HarmonyPatch(typeof(MasterTimelineSequence), "SampleValue")]
+        static class TimelinePreloadSync
+        {
+            static void Prefix(MasterTimelineSequence __instance, float value)
+            {
+                if (!Online || __instance == null || !__instance.enabled || !__instance.gameObject.activeInHierarchy || __instance.IsSuspended) return;
+                ScenesManager scenes = Core.Scenes.Manager;
+                if (scenes == null || !scenes.AutoLoadingUnloading) return;
+                if (InstantLoadScenesController.Instance != null && InstantLoadScenesController.Instance.IsLoading) return;
+                if (__instance.Scenes == null || PreloadedScenesField == null) return;
+                HashSet<MasterTimelineSequence.SceneSettings> preloaded = PreloadedScenesField.GetValue(__instance) as HashSet<MasterTimelineSequence.SceneSettings>;
+                if (preloaded == null || preloaded.Count == 0) return;
+                float now = Time.realtimeSinceStartup;
+                int timelineId = __instance.GetInstanceID();
+                for (int i = 0; i < __instance.Scenes.Count; i++)
+                {
+                    MasterTimelineSequence.SceneSettings settings = __instance.Scenes[i];
+                    if (settings == null || settings.SceneMetaData == null || !preloaded.Contains(settings)) continue;
+                    MoonGuid guid = settings.SceneMetaData.SceneMoonGuid;
+                    if (guid == null || guid == MoonGuid.Empty) continue;
+                    if (settings.PreloadTime <= 0f || value <= settings.StartTime - settings.PreloadTime || value >= settings.StartTime) continue;
+                    if (TimelineSceneLoadedOrLoading(scenes, guid)) continue;
+                    if (!settings.SceneMetaData.CanBeLoaded) continue;
+                    RuntimeSceneMetaData runtimeMeta = scenes.FindRuntimeSceneMetaData(guid);
+                    if (runtimeMeta != null && !runtimeMeta.CanBeLoaded) continue;
+                    PreloadRetryKey key = new PreloadRetryKey(timelineId, guid);
+                    PreloadRetryState state;
+                    if (s_preloadRetries.TryGetValue(key, out state))
+                    {
+                        if (state.Count >= MaxPreloadRetries || now - state.LastAt < PreloadRetryCooldown) continue;
+                    }
+                    else state = new PreloadRetryState();
+                    state.LastAt = now;
+                    state.Count++;
+                    if (s_preloadRetries.Count > 64) s_preloadRetries.Clear();
+                    s_preloadRetries[key] = state;
+                    preloaded.Remove(settings);
+                    TimelinePreloadRetries++;
+                    Services.Log.Info("net: retrying cancelled timeline preload " + guid);
+                }
+            }
+        }
+
         [HarmonyPatch(typeof(SkipCutsceneController), "SkipCutscene")]
         static class Skip
         {

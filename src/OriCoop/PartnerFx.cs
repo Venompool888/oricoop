@@ -28,6 +28,7 @@ namespace OriCoop
         static IRulesHost Host { get { return SessionRules.Host; } }
         public const byte MsgPuppetFx = 66;
         public const byte MsgSoulLink = 80;   // docs/net-msg-ids.md (T-029)
+        public const byte MsgBashFx = 105;    // T-267: remote Bash aim arrow & deflected projectile feedback (ignored by older net16)
         public const byte KindHurt = 0, KindDown = 1;
         public const float GlowSeconds = 0.55f, FadeSeconds = 0.4f;
 
@@ -38,6 +39,7 @@ namespace OriCoop
         public static float LastHurtPlayedAt = -1f, LastReviveAt = -1f;
         public static bool LastHurtStateOn, LastHurtAnimOn;
         public static int SoulLinksSent, SoulLinksReceived;
+        public static int BashAimsSent, BashAimUpdatesSent, BashAimsReceived, BashDeflectsSent, BashDeflectsReceived, BashDeflectsApplied, BashDeflectsSpawned;
 
         static bool s_registered;
 
@@ -52,8 +54,11 @@ namespace OriCoop
             s_registered = true;
             Services.Net.On(MsgPuppetFx, OnNetPuppetFx);
             Services.Net.On(MsgSoulLink, OnNetSoulLink);
-            // Guests only talk to the P2P host: it relays their cast notices to the other guests.
-            if (!PushBlockSync.s_mutateNoForward) Services.Net.Forward(MsgSoulLink);
+            Services.Net.On(MsgBashFx, OnNetBashFx);
+            Services.Net.SessionEnded += ClearAllBashState;
+            Services.Net.PlayerLeft += ClearBashSeat;
+            // Guests only talk to the P2P host: it relays their cast notices and Bash FX to the other guests.
+            if (!PushBlockSync.s_mutateNoForward) Services.Net.Forward(MsgSoulLink, MsgBashFx);
         }
         // Test: send the cast notice without changing the room save.
         internal static void TestSendSoulLink() { TestSendSoulLink(Host.LocalSeat); }
@@ -397,6 +402,755 @@ namespace OriCoop
             try { a(); } catch (Exception) { }
         }
 
+        // ---- T-267: remote Bash aim arrow & deflected projectile trajectory sync -------------------------------------
+        internal enum BashFxKind : byte { AimStart = 0, AimUpdate = 1, AimEnd = 2, AimAbort = 3, Deflect = 4 }
+
+        internal struct BashAimPacket
+        {
+            public byte Seat;
+            public BashFxKind Kind;
+            public float X, Y, Z, Angle;
+            public bool IsProjectile;
+        }
+
+        internal struct BashDeflectPacket
+        {
+            public byte Seat;
+            public float X, Y, Z, Vx, Vy, Gravity, Lifetime;
+            public string Prefab;
+        }
+
+        internal static class BashWire
+        {
+            public const float MaxDistance = 40f;
+            public const float MaxSpeed = 250f;
+            public const float MaxLifetime = 60f;
+            public const int MaxPrefabLength = 128;
+
+            public static bool IsNear(float x, float y, float z, float px, float py, float pz)
+            {
+                float dx = x - px, dy = y - py, dz = z - pz;
+                return dx * dx + dy * dy + dz * dz <= MaxDistance * MaxDistance;
+            }
+
+            public static string StripClone(string name)
+            {
+                if (string.IsNullOrEmpty(name)) return "";
+                const string clone = "(Clone)";
+                int idx = name.IndexOf(clone, StringComparison.Ordinal);
+                return idx >= 0 ? name.Substring(0, idx) : name;
+            }
+
+            public static float ReadFinite(BinaryReader r)
+            {
+                float v = r.ReadSingle();
+                if (float.IsNaN(v) || float.IsInfinity(v)) throw new InvalidDataException("bash fx non-finite float");
+                return v;
+            }
+
+            public static void WriteAim(BinaryWriter w, BashAimPacket p)
+            {
+                w.Write(p.Seat);
+                w.Write((byte)p.Kind);
+                w.Write(p.X); w.Write(p.Y); w.Write(p.Z);
+                w.Write(p.Angle);
+                w.Write((byte)(p.IsProjectile ? 1 : 0));
+            }
+
+            public static BashAimPacket ReadAim(BinaryReader r, byte seat, BashFxKind kind)
+            {
+                if (seat < 1 || seat > Players.MaxSeats || kind > BashFxKind.AimAbort)
+                    throw new InvalidDataException("bash aim header");
+                BashAimPacket p = new BashAimPacket();
+                p.Seat = seat; p.Kind = kind;
+                p.X = ReadFinite(r); p.Y = ReadFinite(r); p.Z = ReadFinite(r);
+                p.Angle = ReadFinite(r);
+                if (p.Angle < -720f || p.Angle > 720f) throw new InvalidDataException("bash aim angle");
+                p.IsProjectile = (r.ReadByte() & 1) != 0;
+                return p;
+            }
+
+            public static void WriteDeflect(BinaryWriter w, BashDeflectPacket p)
+            {
+                w.Write(p.Seat);
+                w.Write((byte)BashFxKind.Deflect);
+                w.Write(p.X); w.Write(p.Y); w.Write(p.Z);
+                w.Write(p.Vx); w.Write(p.Vy);
+                w.Write(p.Gravity); w.Write(p.Lifetime);
+                string prefab = StripClone(p.Prefab);
+                if (prefab.Length > MaxPrefabLength) prefab = prefab.Substring(0, MaxPrefabLength);
+                w.Write(prefab);
+            }
+
+            public static BashDeflectPacket ReadDeflect(BinaryReader r, byte seat)
+            {
+                if (seat < 1 || seat > Players.MaxSeats) throw new InvalidDataException("bash deflect seat");
+                BashDeflectPacket p = new BashDeflectPacket();
+                p.Seat = seat;
+                p.X = ReadFinite(r); p.Y = ReadFinite(r); p.Z = ReadFinite(r);
+                p.Vx = ReadFinite(r); p.Vy = ReadFinite(r);
+                if (p.Vx * p.Vx + p.Vy * p.Vy > MaxSpeed * MaxSpeed) throw new InvalidDataException("bash deflect speed");
+                p.Gravity = ReadFinite(r);
+                p.Lifetime = ReadFinite(r);
+                if (p.Lifetime <= 0f || p.Lifetime > MaxLifetime) throw new InvalidDataException("bash deflect lifetime");
+                p.Prefab = StripClone(r.ReadString());
+                if (p.Prefab.Length > MaxPrefabLength) throw new InvalidDataException("bash deflect prefab");
+                return p;
+            }
+        }
+
+        internal sealed class BashAimThrottle
+        {
+            public const float MinInterval = 0.025f;
+            public const float HeartbeatInterval = 0.05f;
+            public const float AngleStep = 1.5f;
+            public const float PosStepSq = 0.04f;
+
+            public bool Active;
+            public bool EndedByJump;
+            public float LastSentAt;
+            public float LastAngle;
+            public float LastX, LastY, LastZ;
+
+            static float DeltaAngle(float a, float b)
+            {
+                float d = (a - b) % 360f;
+                if (d > 180f) d -= 360f;
+                if (d < -180f) d += 360f;
+                return d;
+            }
+
+            public bool ShouldSendUpdate(float now, float angle, float x, float y, float z)
+            {
+                if (!Active || now - LastSentAt < MinInterval) return false;
+                float dx = x - LastX, dy = y - LastY, dz = z - LastZ;
+                bool changed = Math.Abs(DeltaAngle(angle, LastAngle)) >= AngleStep
+                    || (dx * dx + dy * dy + dz * dz) >= PosStepSq
+                    || (now - LastSentAt) >= HeartbeatInterval;
+                if (!changed) return false;
+                Record(now, angle, x, y, z);
+                return true;
+            }
+
+            public void Record(float now, float angle, float x, float y, float z)
+            {
+                LastSentAt = now; LastAngle = angle; LastX = x; LastY = y; LastZ = z;
+            }
+
+            public void Reset() { Active = false; EndedByJump = false; }
+        }
+
+        sealed class RemoteBashVisual
+        {
+            public int Seat;
+            public Puppet Puppet;
+            public GameObject Root;
+            public Transform Arrow;
+            public Transform Rotator;
+            public Vector3 OriginalScale;
+            public float AppearTime, DisappearTime;
+            public AnimationCurve AppearCurve, DisappearCurve;
+            public Vector3 TargetPos;
+            public float Angle;
+            public bool Disappearing;
+            public float StateTime;
+            public float LastHeardAt;
+        }
+
+        static readonly Dictionary<int, BashAimThrottle> s_localBash = new Dictionary<int, BashAimThrottle>();
+        static readonly Dictionary<int, RemoteBashVisual> s_remoteBash = new Dictionary<int, RemoteBashVisual>();
+        static readonly HashSet<int> s_remoteDeflected = new HashSet<int>();
+        static readonly Dictionary<int, bool> s_origDealerActivated = new Dictionary<int, bool>();
+        static readonly Dictionary<string, GameObject> s_projPrefabs = new Dictionary<string, GameObject>();
+        static readonly System.Type T_bashGame = AccessTools.TypeByName("BashAttackGame");
+        static readonly System.Reflection.FieldInfo F_bashGame = AccessTools.Field(typeof(SeinBashAttack), "m_bashAttackGame");
+        static readonly System.Reflection.FieldInfo F_bashAngle = AccessTools.Field(typeof(SeinBashAttack), "m_bashAngle");
+        static readonly System.Reflection.FieldInfo F_bashGameAngle = T_bashGame != null ? AccessTools.Field(T_bashGame, "Angle") : null;
+        static readonly System.Reflection.FieldInfo F_bashArrowSprite = T_bashGame != null ? AccessTools.Field(T_bashGame, "ArrowSprite") : null;
+        static readonly System.Reflection.FieldInfo F_bashCritical = T_bashGame != null ? AccessTools.Field(T_bashGame, "BashAttackCritical") : null;
+        static readonly System.Reflection.FieldInfo F_bashAppearTime = T_bashGame != null ? AccessTools.Field(T_bashGame, "AppearTime") : null;
+        static readonly System.Reflection.FieldInfo F_bashDisappearTime = T_bashGame != null ? AccessTools.Field(T_bashGame, "DisappearTime") : null;
+        static readonly System.Reflection.FieldInfo F_bashAppearCurve = T_bashGame != null ? AccessTools.Field(T_bashGame, "ArrowAppearScaleCurve") : null;
+        static readonly System.Reflection.FieldInfo F_bashDisappearCurve = T_bashGame != null ? AccessTools.Field(T_bashGame, "ArrowDisappearScaleCurve") : null;
+        static readonly System.Reflection.FieldInfo F_bashOrigScale = T_bashGame != null ? AccessTools.Field(T_bashGame, "m_originalArrowScale") : null;
+        static readonly System.Reflection.FieldInfo F_projCurrentTime = AccessTools.Field(typeof(Projectile), "CurrentTime");
+        static bool s_applyingRemoteDeflect;
+        static int s_localBashAttackSeat;
+        static int s_lastSentDeflectId, s_lastSentDeflectFrame = -1;
+
+        public static bool IsRemoteDeflectedProjectile(GameObject sender)
+        {
+            if (sender == null) return false;
+            Projectile p = sender.GetComponentInParent<Projectile>();
+            return p != null && s_remoteDeflected.Contains(p.gameObject.GetInstanceID());
+        }
+
+        public static bool HasRemoteBashAim(int seat)
+        {
+            RemoteBashVisual v;
+            return s_remoteBash.TryGetValue(seat, out v) && v != null && !v.Disappearing && v.Root != null;
+        }
+
+        static bool IsLocalCaster(SeinCharacter s)
+        {
+            return s != null && (s == Host.P1 || OwnedLocalPuppet(s));
+        }
+
+        static bool IsRemotePuppet(SeinCharacter s)
+        {
+            return Online && s != null && Host.IsPuppet(s) && !OwnedLocalPuppet(s);
+        }
+
+        static BashAimThrottle LocalBashOf(int seat)
+        {
+            BashAimThrottle t;
+            if (!s_localBash.TryGetValue(seat, out t)) { t = new BashAimThrottle(); s_localBash[seat] = t; }
+            return t;
+        }
+
+        static void ClearAllBashState()
+        {
+            s_localBash.Clear();
+            foreach (int seat in new List<int>(s_remoteBash.Keys)) DestroyRemoteBashVisual(seat);
+            s_remoteBash.Clear();
+            s_remoteDeflected.Clear();
+            s_origDealerActivated.Clear();
+        }
+
+        static void ClearBashSeat(int seat)
+        {
+            s_localBash.Remove(seat);
+            DestroyRemoteBashVisual(seat);
+        }
+
+        static void DestroyRemoteBashVisual(int seat)
+        {
+            RemoteBashVisual v;
+            if (!s_remoteBash.TryGetValue(seat, out v)) return;
+            s_remoteBash.Remove(seat);
+            if (v != null && v.Root != null) InstantiateUtility.Destroy(v.Root);
+        }
+
+        static Vector3 BashTargetPos(SeinBashAttack bash)
+        {
+            Component target = bash != null ? bash.TargetAsComponent : null;
+            if (target != null) return target.transform.position;
+            return bash != null && bash.Sein != null ? bash.Sein.Position : Vector3.zero;
+        }
+
+        static float BashAngleOf(SeinBashAttack bash)
+        {
+            if (bash == null) return 0f;
+            if (F_bashGame != null && F_bashGameAngle != null)
+            {
+                object bg = F_bashGame.GetValue(bash);
+                if (bg != null)
+                {
+                    try { return Convert.ToSingle(F_bashGameAngle.GetValue(bg)); } catch (Exception) { }
+                }
+            }
+            if (F_bashAngle != null)
+            {
+                try { return Convert.ToSingle(F_bashAngle.GetValue(bash)); } catch (Exception) { }
+            }
+            return 0f;
+        }
+
+        static float ProjCurrentTime(Projectile p)
+        {
+            if (p == null || F_projCurrentTime == null) return 0f;
+            try { return Convert.ToSingle(F_projCurrentTime.GetValue(p)); } catch (Exception) { return 0f; }
+        }
+
+        static void SetProjCurrentTime(Projectile p, float value)
+        {
+            if (p != null && F_projCurrentTime != null)
+                try { F_projCurrentTime.SetValue(p, value); } catch (Exception) { }
+        }
+
+        static void SendAim(int seat, BashFxKind kind, Vector3 pos, float angle, bool isProj, bool reliable)
+        {
+            EnsureRegistered();
+            BashAimPacket pkt = new BashAimPacket
+            {
+                Seat = (byte)seat, Kind = kind, X = pos.x, Y = pos.y, Z = pos.z, Angle = angle, IsProjectile = isProj
+            };
+            Services.Net.Send(MsgBashFx, reliable, w => BashWire.WriteAim(w, pkt));
+        }
+
+        [HarmonyPatch(typeof(RestoreCheckpointController), "RestoreCheckpoint")]
+        static class BashCheckpointReset { static void Prefix() { ClearAllBashState(); } }
+
+        [HarmonyPatch(typeof(SeinBashAttack), "BeginBash")]
+        static class BashBeginWatch
+        {
+            static bool Prefix(SeinBashAttack __instance)
+            {
+                return !(__instance != null && IsRemotePuppet(__instance.Sein));
+            }
+            static void Postfix(SeinBashAttack __instance, bool __runOriginal)
+            {
+                try
+                {
+                    if (!__runOriginal || !Online || __instance == null || !__instance.IsBashing || !IsLocalCaster(__instance.Sein)) return;
+                    int seat = Host.SeatOf(__instance.Sein);
+                    if (seat < 1) return;
+                    Vector3 pos = BashTargetPos(__instance);
+                    float angle = BashAngleOf(__instance);
+                    bool isProj = __instance.TargetAsComponent is Projectile;
+                    BashAimThrottle st = LocalBashOf(seat);
+                    st.Active = true; st.EndedByJump = false;
+                    st.Record(Time.realtimeSinceStartup, angle, pos.x, pos.y, pos.z);
+                    SendAim(seat, BashFxKind.AimStart, pos, angle, isProj, true);
+                    BashAimsSent++;
+                }
+                catch (Exception e) { Services.Log.Warn("[fx] bash begin send: " + e.Message); }
+            }
+        }
+
+        [HarmonyPatch(typeof(SeinBashAttack), "UpdateBashingState")]
+        static class BashUpdateWatch
+        {
+            static bool Prefix(SeinBashAttack __instance)
+            {
+                return !(__instance != null && IsRemotePuppet(__instance.Sein));
+            }
+            static void Postfix(SeinBashAttack __instance)
+            {
+                try
+                {
+                    if (!Online || __instance == null || !__instance.IsBashing || !IsLocalCaster(__instance.Sein)) return;
+                    int seat = Host.SeatOf(__instance.Sein);
+                    if (seat < 1) return;
+                    BashAimThrottle st = LocalBashOf(seat);
+                    if (!st.Active) return;
+                    Vector3 pos = BashTargetPos(__instance);
+                    float angle = BashAngleOf(__instance);
+                    if (st.ShouldSendUpdate(Time.realtimeSinceStartup, angle, pos.x, pos.y, pos.z))
+                    {
+                        SendAim(seat, BashFxKind.AimUpdate, pos, angle, __instance.TargetAsComponent is Projectile, false);
+                        BashAimUpdatesSent++;
+                    }
+                }
+                catch (Exception e) { Services.Log.Warn("[fx] bash update send: " + e.Message); }
+            }
+        }
+
+        [HarmonyPatch(typeof(SeinBashAttack), "JumpOffTarget", new Type[] { typeof(float) })]
+        static class BashJumpWatch
+        {
+            static void Postfix(SeinBashAttack __instance, float angle)
+            {
+                try
+                {
+                    if (!Online || __instance == null || !IsLocalCaster(__instance.Sein)) return;
+                    int seat = Host.SeatOf(__instance.Sein);
+                    if (seat < 1) return;
+                    BashAimThrottle st = LocalBashOf(seat);
+                    if (!st.Active) return;
+                    st.EndedByJump = true;
+                    Vector3 pos = BashTargetPos(__instance);
+                    SendAim(seat, BashFxKind.AimEnd, pos, angle, __instance.TargetAsComponent is Projectile, true);
+                }
+                catch (Exception e) { Services.Log.Warn("[fx] bash jump send: " + e.Message); }
+            }
+        }
+
+        [HarmonyPatch(typeof(SeinBashAttack), "AttackTarget")]
+        static class BashAttackWatch
+        {
+            static void Prefix(SeinBashAttack __instance, out int __state)
+            {
+                __state = s_localBashAttackSeat;
+                if (Online && __instance != null && IsLocalCaster(__instance.Sein))
+                {
+                    int seat = Host.SeatOf(__instance.Sein);
+                    if (seat >= 1) s_localBashAttackSeat = seat;
+                }
+            }
+            static Exception Finalizer(Exception __exception, int __state)
+            {
+                s_localBashAttackSeat = __state;
+                return __exception;
+            }
+        }
+
+        [HarmonyPatch(typeof(SeinBashAttack), "ExitBash")]
+        static class BashExitWatch
+        {
+            static void Postfix(SeinBashAttack __instance)
+            {
+                try
+                {
+                    if (!Online || __instance == null || !IsLocalCaster(__instance.Sein)) return;
+                    int seat = Host.SeatOf(__instance.Sein);
+                    if (seat < 1) return;
+                    BashAimThrottle st = LocalBashOf(seat);
+                    if (!st.Active) return;
+                    bool sendAbort = !st.EndedByJump;
+                    st.Reset();
+                    if (sendAbort) SendAim(seat, BashFxKind.AimAbort, BashTargetPos(__instance), BashAngleOf(__instance), false, true);
+                }
+                catch (Exception e) { Services.Log.Warn("[fx] bash exit send: " + e.Message); }
+            }
+        }
+
+        struct DeflectBefore { public bool PrevBashed; public Vector3 PrevDir; public int Seat; }
+
+        static int LocalDeflectCasterSeat(Damage d)
+        {
+            if (s_localBashAttackSeat >= 1) return s_localBashAttackSeat;
+            if (d == null || Players.RemoteContext || EnemySync.IsPuppetDamage(d)) return 0;
+            if (d.Sender != null)
+            {
+                SeinCharacter sc = d.Sender.GetComponentInParent<SeinCharacter>();
+                if (sc != null) return IsLocalCaster(sc) ? Host.SeatOf(sc) : 0;
+                SpiritFlameProjectile flame = d.Sender.GetComponent<SpiritFlameProjectile>();
+                if (flame != null && flame.Sein != null) return IsLocalCaster(flame.Sein) ? Host.SeatOf(flame.Sein) : 0;
+            }
+            return Host.P1 != null ? Host.SeatOf(Host.P1) : 0;
+        }
+
+        static bool IsDeflectType(DamageType t)
+        {
+            return t == DamageType.Bash || t == DamageType.ChargeFlame || t == DamageType.Grenade || t == DamageType.StompBlast;
+        }
+
+        [HarmonyPatch(typeof(Projectile), "OnPoolSpawned")]
+        static class RemoteProjectilePoolReset
+        {
+            static void Prefix(Projectile __instance)
+            {
+                if (__instance == null) return;
+                int id = __instance.gameObject.GetInstanceID();
+                s_remoteDeflected.Remove(id);
+                RestoreDamageDealers(__instance.gameObject);
+            }
+        }
+
+        [HarmonyPatch(typeof(Projectile), "OnRecieveDamage")]
+        static class ProjectileDeflectWatch
+        {
+            static void Prefix(Projectile __instance, Damage damage, out DeflectBefore __state)
+            {
+                __state = new DeflectBefore();
+                if (!Online || s_applyingRemoteDeflect || __instance == null || damage == null || !IsDeflectType(damage.Type)) return;
+                int seat = LocalDeflectCasterSeat(damage);
+                if (seat < 1) return;
+                __state.PrevBashed = __instance.HasBeenBashedByOri;
+                __state.PrevDir = __instance.Direction;
+                __state.Seat = seat;
+            }
+
+            static void Postfix(Projectile __instance, Damage damage, DeflectBefore __state)
+            {
+                try
+                {
+                    if (!Online || s_applyingRemoteDeflect || __instance == null || __state.Seat < 1 || damage == null) return;
+                    bool deflected = s_localBashAttackSeat >= 1
+                        || (__instance.HasBeenBashedByOri && !__state.PrevBashed)
+                        || (__instance.Direction != __state.PrevDir);
+                    if (!deflected) return;
+                    int instId = __instance.GetInstanceID();
+                    if (s_lastSentDeflectFrame == Time.frameCount && s_lastSentDeflectId == instId) return;
+                    s_lastSentDeflectFrame = Time.frameCount; s_lastSentDeflectId = instId;
+                    EnsureRegistered();
+                    Vector3 pos = __instance.Position;
+                    Vector3 vel = __instance.SpeedVector;
+                    float life = Mathf.Clamp(__instance.MaximumLiveTime - ProjCurrentTime(__instance), 0.25f, BashWire.MaxLifetime);
+                    string prefab = BashWire.StripClone(__instance.name);
+                    BashDeflectPacket pkt = new BashDeflectPacket
+                    {
+                        Seat = (byte)__state.Seat, X = pos.x, Y = pos.y, Z = pos.z,
+                        Vx = vel.x, Vy = vel.y, Gravity = __instance.Gravity, Lifetime = life, Prefab = prefab
+                    };
+                    Services.Net.Send(MsgBashFx, true, w => BashWire.WriteDeflect(w, pkt));
+                    BashDeflectsSent++;
+                    Host.Trace("player", "bash.deflect.send", "who", "P" + __state.Seat, "pos", pos, "vel", vel, "prefab", prefab);
+                }
+                catch (Exception e) { Services.Log.Warn("[fx] projectile deflect send: " + e.Message); }
+            }
+        }
+
+        static void OnNetBashFx(BinaryReader r)
+        {
+            try
+            {
+                byte seat = r.ReadByte();
+                BashFxKind kind = (BashFxKind)r.ReadByte();
+                if (NetPlay.DeviceSeat(seat) != Services.Net.Sender || Players.IsLocal(seat)) return;
+                Puppet puppet = Players.OfSein(Players.OriOf(seat));
+                if (puppet == null || puppet.IsLocal || puppet.Sein == null) return;
+
+                if (kind == BashFxKind.Deflect)
+                {
+                    BashDeflectPacket pkt = BashWire.ReadDeflect(r, seat);
+                    BashDeflectsReceived++;
+                    if (!NetPlay.LocalInGameplay() || !puppet.Sein.gameObject.activeInHierarchy) return;
+                    Vector3 pPos = puppet.Sein.Position;
+                    if (!BashWire.IsNear(pkt.X, pkt.Y, pkt.Z, pPos.x, pPos.y, pPos.z)) return;
+                    ApplyRemoteDeflect(pkt);
+                    return;
+                }
+
+                BashAimPacket aim = BashWire.ReadAim(r, seat, kind);
+                ApplyRemoteBashAim(puppet, aim);
+            }
+            catch (Exception e) { Services.Log.Warn("[fx] remote bash fx failed: " + e.Message); }
+        }
+
+        static void ApplyRemoteBashAim(Puppet puppet, BashAimPacket aim)
+        {
+            if (aim.Kind == BashFxKind.AimEnd || aim.Kind == BashFxKind.AimAbort)
+            {
+                RemoteBashVisual existing;
+                if (s_remoteBash.TryGetValue(aim.Seat, out existing) && existing != null)
+                {
+                    existing.TargetPos = new Vector3(aim.X, aim.Y, aim.Z);
+                    existing.Angle = aim.Angle;
+                    if (!existing.Disappearing) { existing.Disappearing = true; existing.StateTime = 0f; }
+                }
+                return;
+            }
+            if (!NetPlay.LocalInGameplay() || !puppet.Sein.gameObject.activeInHierarchy || Revive.IsDowned(puppet.Sein)) return;
+            Vector3 pPos = puppet.Sein.Position;
+            if (!BashWire.IsNear(aim.X, aim.Y, aim.Z, pPos.x, pPos.y, pPos.z)) return;
+            Vector3 at = new Vector3(aim.X, aim.Y, aim.Z);
+            if (UI.Cameras.Current != null && !UI.Cameras.Current.IsOnScreenPadded(at, 10f)) return;
+
+            BashAimsReceived++;
+            RemoteBashVisual v;
+            if (!s_remoteBash.TryGetValue(aim.Seat, out v) || v == null || v.Root == null || v.Disappearing)
+            {
+                DestroyRemoteBashVisual(aim.Seat);
+                v = CreateRemoteBashVisual(puppet, at, aim.Angle);
+                if (v == null) return;
+                s_remoteBash[aim.Seat] = v;
+                PlayRemoteBashChargeAnimation(puppet, aim.Seat);
+            }
+            v.TargetPos = at;
+            v.Angle = aim.Angle;
+            v.LastHeardAt = Time.realtimeSinceStartup;
+            UpdateRemoteBashTransform(v);
+        }
+
+        static GameObject FindBashGamePrefab(Puppet puppet)
+        {
+            if (puppet != null && puppet.Sein != null && puppet.Sein.Prefabs != null && puppet.Sein.Prefabs.SeinPrefabSet != null
+                && puppet.Sein.Prefabs.SeinPrefabSet.Bash != null)
+            {
+                SeinBashAttack bash = puppet.Sein.Prefabs.SeinPrefabSet.Bash.GetComponentInChildren<SeinBashAttack>(true);
+                if (bash != null && bash.BashAttackGamePrefab != null) return bash.BashAttackGamePrefab;
+            }
+            SeinCharacter p1 = Host.P1;
+            if (p1 != null && p1.Abilities != null && p1.Abilities.Bash != null) return p1.Abilities.Bash.BashAttackGamePrefab;
+            return null;
+        }
+
+        static RemoteBashVisual CreateRemoteBashVisual(Puppet puppet, Vector3 at, float angle)
+        {
+            GameObject prefab = FindBashGamePrefab(puppet);
+            if (prefab == null || T_bashGame == null) return null;
+            GameObject go = (GameObject)InstantiateUtility.Instantiate(prefab, at, Quaternion.identity);
+            if (go == null) return null;
+            MonoBehaviour bg = go.GetComponent(T_bashGame) as MonoBehaviour;
+            if (bg == null) { InstantiateUtility.Destroy(go); return null; }
+
+            Transform arrow = F_bashArrowSprite != null ? F_bashArrowSprite.GetValue(bg) as Transform : null;
+            Vector3 origScale = Vector3.one;
+            if (F_bashOrigScale != null)
+            {
+                try { origScale = (Vector3)F_bashOrigScale.GetValue(bg); } catch (Exception) { }
+            }
+            if (origScale == Vector3.zero && arrow != null) origScale = arrow.localScale;
+            if (origScale == Vector3.zero) origScale = Vector3.one;
+
+            // Disable local input / audio / critical gameplay components on this visual replica.
+            bg.enabled = false;
+            MonoBehaviour crit = F_bashCritical != null ? F_bashCritical.GetValue(bg) as MonoBehaviour : null;
+            if (crit != null) crit.enabled = false;
+            foreach (Collider c in go.GetComponentsInChildren<Collider>(true)) if (c != null) c.enabled = false;
+            foreach (SoundSource s in go.GetComponentsInChildren<SoundSource>(true)) if (s != null) s.enabled = false;
+
+            Transform rotator = arrow != null && arrow.parent != null ? arrow.parent : go.transform;
+            if (arrow != null) arrow.localScale = Vector3.zero;
+
+            float appearTime = 0.1f, disappearTime = 0.1f;
+            if (F_bashAppearTime != null) try { appearTime = Convert.ToSingle(F_bashAppearTime.GetValue(bg)); } catch (Exception) { }
+            if (F_bashDisappearTime != null) try { disappearTime = Convert.ToSingle(F_bashDisappearTime.GetValue(bg)); } catch (Exception) { }
+            AnimationCurve appearCurve = F_bashAppearCurve != null ? F_bashAppearCurve.GetValue(bg) as AnimationCurve : null;
+            AnimationCurve disappearCurve = F_bashDisappearCurve != null ? F_bashDisappearCurve.GetValue(bg) as AnimationCurve : null;
+
+            RemoteBashVisual v = new RemoteBashVisual
+            {
+                Seat = puppet.Seat, Puppet = puppet, Root = go, Arrow = arrow, Rotator = rotator,
+                OriginalScale = origScale,
+                AppearTime = Mathf.Max(0.01f, appearTime),
+                DisappearTime = Mathf.Max(0.01f, disappearTime),
+                AppearCurve = appearCurve,
+                DisappearCurve = disappearCurve,
+                TargetPos = at, Angle = angle, LastHeardAt = Time.realtimeSinceStartup
+            };
+            Runner.Get();
+            return v;
+        }
+
+        static void PlayRemoteBashChargeAnimation(Puppet puppet, int seat)
+        {
+            try
+            {
+                if (puppet == null || puppet.Sein == null || puppet.Sein.PlatformBehaviour == null
+                    || puppet.Sein.PlatformBehaviour.Visuals == null || puppet.Sein.PlatformBehaviour.Visuals.Animation == null) return;
+                SeinBashAttack bash = puppet.Sein.Abilities != null ? puppet.Sein.Abilities.Bash : null;
+                if (bash == null || bash.BashChargeAnimation == null) return;
+                puppet.Sein.PlatformBehaviour.Visuals.Animation.PlayLoop(bash.BashChargeAnimation, 10,
+                    delegate { return HasRemoteBashAim(seat); }, false);
+            }
+            catch (Exception) { }
+        }
+
+        static void UpdateRemoteBashTransform(RemoteBashVisual v)
+        {
+            if (v == null || v.Root == null) return;
+            v.Root.transform.position = v.TargetPos;
+            if (v.Rotator != null) v.Rotator.rotation = Quaternion.Euler(0f, 0f, v.Angle);
+        }
+
+        static void TickRemoteBashVisuals()
+        {
+            if (s_remoteBash.Count == 0) return;
+            float dt = Time.deltaTime;
+            float now = Time.realtimeSinceStartup;
+            List<int> remove = null;
+            foreach (KeyValuePair<int, RemoteBashVisual> kv in s_remoteBash)
+            {
+                RemoteBashVisual v = kv.Value;
+                if (v == null || v.Root == null || !Online || v.Puppet == null || v.Puppet.Sein == null
+                    || !v.Puppet.Sein.gameObject.activeInHierarchy || Revive.IsDowned(v.Puppet.Sein))
+                {
+                    if (remove == null) remove = new List<int>();
+                    remove.Add(kv.Key);
+                    continue;
+                }
+                if (!v.Disappearing && now - v.LastHeardAt > 4f) { v.Disappearing = true; v.StateTime = 0f; }
+                v.StateTime += dt;
+                UpdateRemoteBashTransform(v);
+                if (v.Disappearing)
+                {
+                    float u = Mathf.Clamp01(v.StateTime / v.DisappearTime);
+                    float s = v.DisappearCurve != null ? v.DisappearCurve.Evaluate(u) : (1f - u);
+                    if (v.Arrow != null) v.Arrow.localScale = v.OriginalScale * s;
+                    if (u >= 1f) { if (remove == null) remove = new List<int>(); remove.Add(kv.Key); }
+                }
+                else
+                {
+                    float u = Mathf.Clamp01(v.StateTime / v.AppearTime);
+                    float s = v.AppearCurve != null ? v.AppearCurve.Evaluate(u) : u;
+                    if (v.Arrow != null) v.Arrow.localScale = v.OriginalScale * s;
+                }
+            }
+            if (remove != null) foreach (int seat in remove) DestroyRemoteBashVisual(seat);
+        }
+
+        static void MarkRemoteDeflected(GameObject go)
+        {
+            if (go == null) return;
+            s_remoteDeflected.Add(go.GetInstanceID());
+            foreach (DamageDealer d in go.GetComponentsInChildren<DamageDealer>(true))
+            {
+                if (d == null) continue;
+                int id = d.GetInstanceID();
+                if (!s_origDealerActivated.ContainsKey(id)) s_origDealerActivated[id] = d.Activated;
+                d.Activated = false;
+            }
+        }
+
+        static void RestoreDamageDealers(GameObject go)
+        {
+            if (go == null || s_origDealerActivated.Count == 0) return;
+            foreach (DamageDealer d in go.GetComponentsInChildren<DamageDealer>(true))
+            {
+                if (d == null) continue;
+                int id = d.GetInstanceID();
+                bool orig;
+                if (s_origDealerActivated.TryGetValue(id, out orig)) { d.Activated = orig; s_origDealerActivated.Remove(id); }
+            }
+        }
+
+        static Projectile FindMatchingProjectile(Vector3 pos, string prefabName)
+        {
+            Projectile bestNamed = null, bestAny = null;
+            float bestNamedDist = 4.5f * 4.5f, bestAnyDist = 2.5f * 2.5f;
+            foreach (Projectile p in UnityEngine.Object.FindObjectsOfType<Projectile>())
+            {
+                if (p == null || !p.gameObject.activeInHierarchy || p.HasBeenBashedByOri || s_remoteDeflected.Contains(p.gameObject.GetInstanceID())) continue;
+                float d2 = (p.Position - pos).sqrMagnitude;
+                if (!string.IsNullOrEmpty(prefabName) && BashWire.StripClone(p.name) == prefabName)
+                {
+                    if (d2 <= bestNamedDist) { bestNamedDist = d2; bestNamed = p; }
+                }
+                else if (d2 <= bestAnyDist) { bestAnyDist = d2; bestAny = p; }
+            }
+            return bestNamed ?? bestAny;
+        }
+
+        static GameObject FindProjectilePrefab(string prefabName)
+        {
+            if (string.IsNullOrEmpty(prefabName)) return null;
+            GameObject prefab;
+            if (s_projPrefabs.TryGetValue(prefabName, out prefab) && prefab != null) return prefab;
+            foreach (UnityEngine.Object o in Resources.FindObjectsOfTypeAll(typeof(Projectile)))
+            {
+                Projectile p = o as Projectile;
+                if (p == null || p.name.IndexOf("(Clone)", StringComparison.Ordinal) >= 0) continue;
+                if (BashWire.StripClone(p.name) == prefabName) { s_projPrefabs[prefabName] = p.gameObject; return p.gameObject; }
+            }
+            return null;
+        }
+
+        static void ApplyRemoteDeflect(BashDeflectPacket pkt)
+        {
+            Vector3 pos = new Vector3(pkt.X, pkt.Y, pkt.Z);
+            Vector3 vel = new Vector3(pkt.Vx, pkt.Vy, 0f);
+            Projectile existing = FindMatchingProjectile(pos, pkt.Prefab);
+            if (existing != null)
+            {
+                existing.Position = pos;
+                existing.SpeedVector = vel;
+                existing.Gravity = pkt.Gravity;
+                existing.HasBeenBashedByOri = true;
+                existing.Owner = null;
+                existing.MaximumLiveTime = Mathf.Max(existing.MaximumLiveTime, ProjCurrentTime(existing) + pkt.Lifetime);
+                MarkRemoteDeflected(existing.gameObject);
+                BashDeflectsApplied++;
+                Host.Trace("player", "bash.deflect.apply", "who", "P" + pkt.Seat, "pos", pos, "vel", vel, "prefab", pkt.Prefab, "mode", "redirect");
+                return;
+            }
+            GameObject prefab = FindProjectilePrefab(pkt.Prefab);
+            if (prefab == null) return;
+            s_applyingRemoteDeflect = true;
+            try
+            {
+                GameObject go = (GameObject)InstantiateUtility.Instantiate(prefab, pos, Quaternion.identity);
+                if (go == null) return;
+                Projectile p = go.GetComponent<Projectile>();
+                if (p == null) { InstantiateUtility.Destroy(go); return; }
+                p.SpeedVector = vel;
+                p.Gravity = pkt.Gravity;
+                p.HasBeenBashedByOri = true;
+                p.Owner = null;
+                float startTime = p.EnableCollisionGracePeriod ? Mathf.Max(0f, p.CollisionGracePeriod + 0.01f) : 0f;
+                SetProjCurrentTime(p, startTime);
+                p.MaximumLiveTime = startTime + pkt.Lifetime;
+                Collider col = go.GetComponent<Collider>();
+                if (col != null) col.enabled = true;
+                MarkRemoteDeflected(go);
+                BashDeflectsSpawned++;
+                Host.Trace("player", "bash.deflect.apply", "who", "P" + pkt.Seat, "pos", pos, "vel", vel, "prefab", pkt.Prefab, "mode", "spawn");
+            }
+            finally { s_applyingRemoteDeflect = false; }
+        }
+
         class Runner : MonoBehaviour
         {
             static Runner s_inst;
@@ -409,6 +1163,7 @@ namespace OriCoop
                 s_inst = go.AddComponent<Runner>();
                 return s_inst;
             }
+            void Update() { TickRemoteBashVisuals(); }
         }
     }
 }

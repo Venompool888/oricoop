@@ -417,6 +417,27 @@ static class CsRoomTests
             Equal("", CsRoomSummary.Clock(-1));
             Equal("slot=2;area=ab", new CsRoomSummary { Slot = 1, Area = "a;b=" }.Encode());
         });
+
+        run("cs room: T-265 explicit OwnerSeat governs ManagerSeat and CanHost=false blocks hosting without save", delegate {
+            CsRoomModel m = Model();
+            Seat(m, 1, "rejoiner", true, false, 10);
+            Seat(m, 2, "member", false, true, 15);
+            m.Seats[2].Playing = true;
+            m.OwnerSeat = 2;
+            m.CanHost = false;
+            Equal(2, m.ManagerSeat);
+            Equal(false, m.IsManager);
+            Equal("成员", m.Row(1).Role);
+            Equal("房主", m.Row(2).Role);
+            Equal("Start,Ready,Leave", Join(Actions(m)));
+
+            // Even if P2 is not playing and P1 owns an empty lobby without a save, Start stays disabled.
+            m.Seats[2].Playing = false;
+            m.OwnerSeat = 1;
+            m.Seats[1].Ready = true;
+            Equal(false, m.CanStart);
+            Equal(CsRoomAction.None, m.Shortcut(CsRoomAction.Start));
+        });
     }
 
     static string Ping(int rtt)

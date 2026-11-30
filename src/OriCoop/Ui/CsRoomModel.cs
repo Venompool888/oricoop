@@ -115,6 +115,7 @@ namespace OriCoop.Ui
         // (a 我的房间 room's open invite code, or a server-list room's live room code). LeaveAsked = 离开房间 was pressed and the
         // bar asks to confirm.
         public bool InGame, HasCode, LeaveAsked;
+        public bool CanHost = true;   // false when this PC joined without a local save slot and has no game running
         public int FocusBar;     // index into Bar() while FocusRow == BarRow
         public int OwnerSeat;
         Func<string, string> m_text;
@@ -129,6 +130,7 @@ namespace OriCoop.Ui
         {
             get
             {
+                if (OwnerSeat >= 1 && OwnerSeat <= SeatCount && Seats[OwnerSeat].Taken && Seats[OwnerSeat].Online) return OwnerSeat;
                 for (int s = 1; s <= SeatCount; s++) if (Seats[s].Taken && Seats[s].Online) return s;
                 return 0;
             }
@@ -164,7 +166,7 @@ namespace OriCoop.Ui
             }
         }
 
-        public bool CanStart { get { return IsManager && AllReady; } }
+        public bool CanStart { get { return IsManager && CanHost && AllReady; } }
 
         // T-173 (room-v2-a): the room's name can be changed ([E] 改名) by the room's manager only, and not once a game is
         // already running (the name is the room's, set before it plays).
@@ -268,7 +270,7 @@ namespace OriCoop.Ui
             if (GameRunning) Add(bar, CsRoomAction.Start, "csroom.act.join_game", true);
             else if (manager) Add(bar, CsRoomAction.Start, "csroom.act.start", CanStart);
             Add(bar, CsRoomAction.Ready, LocalReady ? "csroom.act.unready" : "csroom.act.ready", true);
-            if (manager && !GameRunning && !Persistent) Add(bar, CsRoomAction.SwitchSave, "csroom.act.switch", true);
+            if (manager && CanHost && !GameRunning && !Persistent) Add(bar, CsRoomAction.SwitchSave, "csroom.act.switch", true);
             if (manager) Add(bar, CsRoomAction.Kick, "csroom.act.kick", CanKick(KickSeat));
             Add(bar, CsRoomAction.Leave, "csroom.act.leave", true);
             MarkFocus(bar);
@@ -350,6 +352,34 @@ namespace OriCoop.Ui
         public void ClickRow(int seat)
         {
             if (seat >= 1 && seat <= SeatCount) { FocusRow = seat - 1; Pick(seat); }
+        }
+    }
+
+    // T-265: prevents NativeLobby.LobbyTick() on PageJoin from firing Proceed() every frame
+    // after OnlineRoomScreen.Confirmed or if OnlineProceed() returns without leaving PageJoin.
+    internal sealed class JoinProceedGate
+    {
+        public const float ConnectDelay = 0.6f;
+        float m_connectedAt;
+        bool m_proceeded;
+
+        public bool ConnectedShown { get { return m_connectedAt > 0f; } }
+
+        public void Reset()
+        {
+            m_connectedAt = 0f;
+            m_proceeded = false;
+        }
+
+        public bool ShouldProceed(bool onJoinPage, bool partnerHere, bool roomVisible, bool roomConfirmed, float now)
+        {
+            if (!onJoinPage || roomVisible) return false;
+            if (roomConfirmed || m_proceeded) return false;
+            if (!partnerHere) { m_connectedAt = 0f; return false; }
+            if (m_connectedAt <= 0f) { m_connectedAt = now; return false; }
+            if (now - m_connectedAt < ConnectDelay) return false;
+            m_proceeded = true;
+            return true;
         }
     }
 }

@@ -21,8 +21,6 @@ namespace OriCoop
             public GameText GameText;
             public MessageBox Box;
             public Renderer GameRenderer;
-            public GlowRing Ring;
-            public int RingSeat;
             public string Plain = "";
             // Per-frame caches (UpdateTag runs every frame per teammate): the composed tag strings, what the game-font
             // text was last rendered with, and our own copy of each glyph renderer's material.
@@ -96,7 +94,6 @@ namespace OriCoop
         static void Hide(Hud hud)
         {
             if (hud == null) return;
-            if (hud.Ring != null) hud.Ring.Hide();
             try { if (hud.Go != null) hud.Go.SetActive(false); }
             catch (System.Exception e) { Warn("hide TextMesh", e); }
             HideGameText(hud);
@@ -269,22 +266,15 @@ namespace OriCoop
                 || p2.Mortality == null || p2.Mortality.Health == null) { Hide(hud); return; }
             float a = p2.gameObject.activeInHierarchy && !Revive.IsDowned(p2) && !TestHide ? GameHudOpacity() : 0f;
             if (a <= 0.01f) { Hide(hud); return; }
-            if (!hud.Go.activeSelf) hud.Go.SetActive(true);
-            ComposeBoth(hud, seat, a);
-            SetMesh(hud, hud.Composed, hud.ComposedShadow);
-            hud.Text.color = new Color(1f, 0.85f, 0.4f, a);   // Visible reads this alpha; the colour itself comes from the tags
             Camera game = UI.Cameras.Current != null ? UI.Cameras.Current.Camera : null, gui = GuiCamera();
             if (game == null || gui == null) { Hide(hud); return; }
             Vector3 vp = game.WorldToViewportPoint(new Vector3(p2.Position.x, p2.Position.y + 1.3f, p2.Position.z));
             if (vp.z < 0f || vp.x < -0.1f || vp.x > 1.1f || vp.y < -0.1f || vp.y > 1.1f) { Hide(hud); return; }
-            if (hud.Ring == null || hud.RingSeat != seat)
-            {
-                if (hud.Ring != null) hud.Ring.Destroy();
-                Color color = Roles.ColorOf(seat);
-                hud.Ring = new GlowRing("OriCoop_SeatRing_P" + seat, color, color, 0.28f);
-                hud.RingSeat = seat;
-            }
-            hud.Ring.Place(p2.Position + Vector3.down * 0.35f, 0.04f, 1f, a * 0.85f);
+            if (ForcedSync.OverlapsPrompt(vp.x, vp.y)) { Hide(hud); return; }
+            if (!hud.Go.activeSelf) hud.Go.SetActive(true);
+            ComposeBoth(hud, seat, a);
+            SetMesh(hud, hud.Composed, hud.ComposedShadow);
+            hud.Text.color = new Color(1f, 0.85f, 0.4f, a);   // Visible reads this alpha; the colour itself comes from the tags
             Vector3 wp = gui.ViewportToWorldPoint(new Vector3(vp.x, vp.y, 8f));
             hud.Go.transform.position = wp;
             hud.Go.transform.rotation = gui.transform.rotation;
@@ -360,8 +350,9 @@ namespace OriCoop
         static void DestroyHud(Hud hud)
         {
             if (hud.Go != null) Object.Destroy(hud.Go);
-            if (hud.Ring != null) hud.Ring.Destroy();
-            hud.Ring = null;
+            hud.Go = null; hud.Text = null; hud.Shadow = null; hud.Renderer = null;
+            hud.Plain = ""; hud.Composed = hud.ComposedShadow = null; hud.ComposedAlpha = -1f;
+            hud.MeshText = hud.MeshShadow = null;
             DestroyGameText(hud);
         }
 

@@ -49,7 +49,7 @@ namespace OriCoop
         sealed class DamageStamp { public ulong Id; public bool Puppet; }
         sealed class PendingHit { public Actor Actor; public uint Generation; public ulong Id; public Damage Damage; public bool BindGeneration; }
         sealed class PendingShot { public Actor Actor; public Projectile Projectile; public GameObject Prefab; }
-        public sealed class ProjectileIdentity : MonoBehaviour { public ulong Id; public bool Cosmetic; public float Expires; public string FxName; }
+        public sealed class ProjectileIdentity : MonoBehaviour { public ulong Id; public bool Cosmetic; public bool Deflected; public float Expires; public string FxName; }
         public sealed class PuppetAttack : MonoBehaviour { public bool IsPuppet; }
         sealed class Call { public Actor Previous; public bool Attack, PuppetAttack, Entered; }
         sealed class HitObservation { public Actor Actor; public float Before, Amount; public DamageType Type; public ulong Id; }
@@ -74,15 +74,17 @@ namespace OriCoop
         static readonly List<ProjectileIdentity> s_copies = new List<ProjectileIdentity>();
         static readonly Dictionary<SceneManagerScene, bool> s_pins = new Dictionary<SceneManagerScene, bool>();
         static IEnemyHost s_host;
-        static Actor s_active; static int s_attackDepth; static bool s_applying, s_spawning, s_session, s_restoringController, s_puppetDeath;
+        static Actor s_active; static int s_attackDepth; static bool s_applying, s_spawning, s_session, s_restoringController, s_puppetDeath, s_restoringCheckpoint;
         static float s_fxWindow; static int s_fxCount; static DifficultyMode s_difficulty;
         static HitIds s_ids; static float s_scanAt, s_streamAt, s_logAt, s_tokenTime, s_tokens;
         static readonly List<Vector3> s_pinPositions = new List<Vector3>();
         public static long BytesSent, BytesReceived, EstimatedWireBytesSent;
         public static int Unmirrored, KeptScenes, UnresolvedProjectiles;
-        public static int DeathEffects, OwnerDeathEffects, FxSent, FxReceived, UnresolvedFx;
+        public static int DeathEffects, OwnerDeathEffects, FxSent, FxReceived, UnresolvedFx, CheckpointResets;
         public static float StreamMilliseconds;
         static bool Active { get { return Services.Net.Enabled && Services.Net.Connected && s_host.RemoteHello && s_session; } }
+        static bool Reloading { get { return s_restoringCheckpoint || SaveSync.IsReloading; } }
+        static bool IgnoreIncomingNet() { return !Active || Reloading || (Services.Net.IsHost && Services.Net.Sender > 1 && !SaveSync.GuestPlaysWorld(Services.Net.Sender)); }
         static bool Mine(Actor a) { RefreshOwnership(a); return a.Mine(s_host.LocalSeat); }
         static string Key(MoonGuid scene, MoonGuid id) { return scene.ToString() + ":" + id.ToString(); }
         static ulong NextId() { if (s_ids == null) s_ids = NewIds(); return s_ids.Next(s_host.LocalSeat); }   // T-208 (6): Enemies/HitIds.cs
@@ -151,11 +153,38 @@ namespace OriCoop
             DropCopies();   // T-208 (2): before the index of the pieces is cleared
             EnemyAuthority.Policy = null;
             foreach (ProjectileIdentity p in s_copies) if (p != null) InstantiateUtility.Destroy(p.gameObject);
-            ReleasePins(); s_actors.Clear(); s_placeholderKeys.Clear(); s_entities.Clear(); s_machines.Clear(); s_damage.Clear(); s_damageOrder.Clear(); s_pieces.Clear();
+            ReleasePins(); s_actors.Clear(); s_placeholderKeys.Clear(); s_entities.Clear(); s_machines.Clear(); s_damage.Clear(); s_damageOrder.Clear(); s_pieces.Clear(); s_splits.Clear();
             s_symbols.Clear(); s_remoteSymbols.Clear(); s_pendingHits.Clear(); s_shots.Clear(); s_victimHits.Clear(); s_copies.Clear();
-            s_session = false; s_active = null; s_attackDepth = 0; s_spawning = s_applying = s_puppetDeath = false;
-            s_fxPrefabs.Clear(); s_animationMisses.Clear(); s_fxWindow = 0; s_fxCount = 0; DeathEffects = OwnerDeathEffects = FxSent = FxReceived = UnresolvedFx = 0;
+            s_session = false; s_active = null; s_attackDepth = 0; s_spawning = s_applying = s_restoringController = s_puppetDeath = s_restoringCheckpoint = false; s_splitting = null; s_splitIndex = 0;
+            s_fxPrefabs.Clear(); s_animationMisses.Clear(); s_fxWindow = 0; s_fxCount = 0; DeathEffects = OwnerDeathEffects = FxSent = FxReceived = UnresolvedFx = CheckpointResets = 0;
             s_scanAt = s_streamAt = s_logAt = 0; BytesSent = BytesReceived = EstimatedWireBytesSent = 0; Unmirrored = KeptScenes = UnresolvedProjectiles = 0;
+        }
+        // T-275: team wipe reloads the checkpoint like vanilla single-player; drop pre-wipe enemy life/ownership/leases while keeping the session and symbols intact.
+        internal static void OnCheckpointRestore(string reason)
+        {
+            if (!s_session) return;
+            int cleared = s_actors.Count;
+            if (EnemyAuthority.Policy != null) foreach (Actor a in s_actors.Values) { EnemyAuthority.Policy.Release(a.Key); RestoreBodies(a); }
+            else foreach (Actor a in s_actors.Values) RestoreBodies(a);
+            DropCopies();
+            foreach (ProjectileIdentity p in s_copies) if (p != null) InstantiateUtility.Destroy(p.gameObject);
+            ReleasePins(); s_actors.Clear(); s_placeholderKeys.Clear(); s_entities.Clear(); s_machines.Clear(); s_damage.Clear(); s_damageOrder.Clear(); s_pieces.Clear(); s_splits.Clear();
+            s_pendingHits.Clear(); s_shots.Clear(); s_victimHits.Clear(); s_copies.Clear();
+            s_active = null; s_attackDepth = 0; s_spawning = s_applying = s_restoringController = s_puppetDeath = false; s_splitting = null; s_splitIndex = 0;
+            s_scanAt = s_streamAt = 0; s_ids = NewIds(); CheckpointResets++;
+            Services.Log.Info("net: E3 checkpoint reset (" + reason + ") cleared=" + cleared);
+        }
+        [HarmonyPatch(typeof(RestoreCheckpointController), "RestoreCheckpoint")]
+        static class CheckpointRestoreReset
+        {
+            static void Prefix()
+            {
+                if (!Active) return;
+                s_restoringCheckpoint = true;
+                SaveSync.NoteHostCheckpointRestore();
+                OnCheckpointRestore("RestoreCheckpoint");
+            }
+            static Exception Finalizer(Exception __exception) { s_restoringCheckpoint = false; return __exception; }
         }
         static void Send(byte type, bool reliable, Action<BinaryWriter> body, int seat = 0)
         {
@@ -580,6 +609,7 @@ namespace OriCoop
         }
         static void ReadPresence(BinaryReader r)
         {
+            if (IgnoreIncomingNet()) return;
             Actor a = ReadId(r); a.Origin = ReadVector(r); bool loaded = r.ReadBoolean();
             if (!Services.Net.IsHost) return;
             // Position alone never grants authority: the chosen seat must report the scene loaded.
@@ -661,6 +691,7 @@ namespace OriCoop
         }
         static void ReadAuthority(BinaryReader r)
         {
+            if (IgnoreIncomingNet()) return;
             Actor a = ReadId(r); EnemyTransfer transfer = EnemyWire.ReadAuthority(r);
             byte operation = transfer.Operation; uint epoch = transfer.Epoch; int owner = transfer.Owner;
             if (operation == 0)
@@ -698,6 +729,7 @@ namespace OriCoop
         }
         static void ReadHandoff(BinaryReader r)
         {
+            if (IgnoreIncomingNet()) return;
             Actor a = ReadId(r); EnemyTransfer transfer = EnemyWire.ReadHandoff(r); uint epoch = transfer.Epoch; int owner = transfer.Owner; State s = ReadState(r, a, true);
             if (!a.CanAcceptHandoff(Services.Net.IsHost, Services.Net.Sender, epoch, owner)) return;
             a.CompleteHandoff(owner, epoch, delegate { return Now; });
@@ -774,6 +806,7 @@ namespace OriCoop
         }
         static void ReadSnapshots(BinaryReader r)
         {
+            if (IgnoreIncomingNet()) return;
             long before = r.BaseStream.Position; int count = r.ReadByte();
             if (count > 16) throw new InvalidDataException("E3 snapshot count");
             for (int i = 0; i < count; i++)
@@ -790,6 +823,7 @@ namespace OriCoop
         }
         static void ReadLife(BinaryReader r)
         {
+            if (IgnoreIncomingNet()) return;
             Actor a = ReadId(r); uint epoch = r.ReadUInt32(); byte kind = r.ReadByte(); ulong hit = r.ReadUInt64(); a.Origin = ReadVector(r); State s = ReadState(r, a, true);
             if (!a.AcceptOwnerMessage(s_host.LocalSeat, epoch, Services.Net.Sender, true))
             {
@@ -950,10 +984,14 @@ namespace OriCoop
             static Exception Finalizer(Exception __exception, bool __state) { return ContextFinalizer(__exception, __state); }
         }
 
-        static bool PlayerDamage(DamageType t)
+        static bool PlayerDamage(DamageType t) { return EnemyOwnership.IsPlayerDamageType((int)t); }
+        static bool ForwardableDamage(Damage d)
         {
-            return t == DamageType.SpiritFlame || t == DamageType.SpiritFlameSplatter || t == DamageType.ChargeFlame
-                || t == DamageType.Bash || t == DamageType.Stomp || t == DamageType.StompBlast || t == DamageType.Grenade || t == DamageType.LevelUp;
+            Projectile p = d.Sender == null ? null : d.Sender.GetComponentInParent<Projectile>();
+            if (p == null) return EnemyOwnership.ShouldForwardHit((int)d.Type, false, false);
+            ProjectileIdentity tag = p.GetComponent<ProjectileIdentity>();
+            bool deflected = p.HasBeenBashedByOri || (tag != null && tag.Deflected);
+            return EnemyOwnership.ShouldForwardHit((int)d.Type, true, deflected);
         }
         static DamageStamp Stamp(Damage d)
         {
@@ -961,7 +999,7 @@ namespace OriCoop
             if (s_damage.TryGetValue(d, out s)) return s;
             s = new DamageStamp(); s.Id = NextId();
             GameObject sender = d.Sender; SpiritFlameProjectile flame = sender == null ? null : sender.GetComponent<SpiritFlameProjectile>();
-            s.Puppet = PlayerDamage(d.Type) && (s_attackDepth > 0 || s_host.Inside
+            s.Puppet = ForwardableDamage(d) && (s_attackDepth > 0 || s_host.Inside
                 || (sender != null && (s_host.BelongsToP2(sender.transform) || IsPuppetAttack(sender)))
                 || (flame != null && s_host.IsRemoteSein(flame.Sein)));
             s_damage[d] = s; s_damageOrder.Enqueue(d);
@@ -1003,7 +1041,7 @@ namespace OriCoop
             // which every full state carries.
             if (d.Type == DamageType.Enemy && Mine(a)) return true;
             if (Mine(a)) { if (!AcceptOwnerHit(a, stamp.Id)) return false; a.LastHit = stamp.Id; return true; }
-            if (!PlayerDamage(d.Type) || !Remember(a, stamp.Id)) return false;
+            if (!ForwardableDamage(d) || !Remember(a, stamp.Id)) return false;
             // Unknown authority and frozen transfers queue rather than lose an attack.
             PendingHit pending = new PendingHit(); pending.Actor = a; pending.Generation = a.Generation; pending.Id = stamp.Id; pending.Damage = d;
             pending.BindGeneration = !a.Known;
@@ -1028,6 +1066,7 @@ namespace OriCoop
         }
         static void ReadHit(BinaryReader r)
         {
+            if (IgnoreIncomingNet()) return;
             Actor a = ReadId(r); EnemyHit hit = EnemyWire.ReadHit(r); uint epoch = hit.Epoch, generation = hit.Generation; ulong id = hit.Id;
             Damage d = FromWire(hit.Damage, Local == null ? null : Local.gameObject);
             Trace("hit-recv", a, "hit=" + id + " sourceSeat=" + (id >> 32) + " amount=" + d.Amount);
@@ -1047,6 +1086,7 @@ namespace OriCoop
             if (a.Entity == null || a.Entity.DamageReciever == null || a.Latest.Killed)
             { Services.Log.Warn("net: E3 hit unavailable id=" + id + " " + Describe(a.Key)); return; }
             if (a.Applied.Contains(id)) return;
+            if (damage.Sender == null) damage = new Damage(damage.Amount, damage.Force, damage.Position, damage.Type, a.Entity.gameObject);
             // Applying a network hit suppresses echoing, but never receiver deduplication. The
             // game's damage broadcast may re-enter this receiver through other components.
             DamageStamp stamp = Stamp(damage); stamp.Id = id; stamp.Puppet = false;
@@ -1164,14 +1204,14 @@ namespace OriCoop
         static class PlaceholderUpdate
         {
             static bool Prefix(RespawningPlaceholder __instance)
-            { if (!Active) return true; Actor a = Track(__instance); return a == null || Mine(a); }
+            { if (!Active) return true; if (Reloading) return false; Actor a = Track(__instance); return a == null || Mine(a); }
         }
         [HarmonyPatch(typeof(RespawningPlaceholder), "Spawn")]
         static class PlaceholderSpawn
         {
             static bool Prefix(RespawningPlaceholder __instance)
-            { if (!Active || s_spawning) return true; Actor a = Track(__instance); return a == null || Mine(a) || (a.Known && a.Latest.Alive && !a.Latest.Killed); }
-            static void Postfix(RespawningPlaceholder __instance) { if (Active) Track(__instance); }
+            { if (!Active || s_spawning) return true; if (Reloading) return false; Actor a = Track(__instance); return a == null || Mine(a) || (a.Known && a.Latest.Alive && !a.Latest.Killed); }
+            static void Postfix(RespawningPlaceholder __instance) { if (Active && !Reloading) Track(__instance); }
         }
         [HarmonyPatch(typeof(RespawningPlaceholder), "OnDeath")]
         static class PlaceholderDeath
@@ -1179,7 +1219,7 @@ namespace OriCoop
             static void Prefix(RespawningPlaceholder __instance, Damage damage, out bool __state)
             {
                 __state = false;
-                if (!Active) return; Actor a = Track(__instance); if (a == null) return;
+                if (!Active || Reloading) return; Actor a = Track(__instance); if (a == null) return;
                 __state = Mine(a) && a.Entity != null && a.Entity.DamageReciever != null && a.Entity.DamageReciever.DeathAction != null;
                 a.LastDeath = damage.Type + ":" + damage.Amount;
                 Trace("death", a, "hit=" + a.LastHit + " type=" + damage.Type + " amount=" + damage.Amount);
@@ -1187,7 +1227,7 @@ namespace OriCoop
             }
             static void Postfix(RespawningPlaceholder __instance, bool __state)
             {
-                if (!Active) return; Actor a = Track(__instance); if (a == null || !Mine(a)) return;
+                if (!Active || Reloading) return; Actor a = Track(__instance); if (a == null || !Mine(a)) return;
                 if (__state) OwnerDeathEffects++;
                 a.Latest = Capture(a, true); a.Latest.Killed = true; a.Latest.Alive = false; a.Latest.Health = 0;
                 a.DeathTime = Now; SendLife(a, 2);
@@ -1198,7 +1238,7 @@ namespace OriCoop
         {
             static void Prefix(RespawningPlaceholder __instance)
             {
-                if (!Active) return; Actor a = Track(__instance); if (a == null) return;
+                if (!Active || Reloading) return; Actor a = Track(__instance); if (a == null) return;
                 if (Mine(a)) a.Latest = Capture(a, true);
                 a.Loaded = false; a.Placeholder = null; Announce(a);
                 if (Services.Net.IsHost) Decide(a);
@@ -1224,7 +1264,7 @@ namespace OriCoop
             ProjectileIdentity recycled = instance.GetComponent<ProjectileIdentity>();
             if (recycled != null && recycled.FxName != null)
             {
-                s_copies.Remove(recycled); recycled.FxName = null; recycled.Id = 0; recycled.Cosmetic = false;
+                s_copies.Remove(recycled); recycled.FxName = null; recycled.Id = 0; recycled.Cosmetic = false; recycled.Deflected = false;
             }
             bool playerAttack = instance.GetComponent<SpiritFlameProjectile>() != null || instance.GetComponent<ChargeFlameBurst>() != null
                 || instance.GetComponent<GrenadeBurst>() != null || instance.GetComponent<SpiritGrenade>() != null;
@@ -1262,11 +1302,12 @@ namespace OriCoop
                 return;
             }
             ProjectileIdentity identity = projectile.GetComponent<ProjectileIdentity>(); if (identity == null) identity = instance.AddComponent<ProjectileIdentity>();
-            identity.Id = NextId(); identity.Cosmetic = false;
+            identity.Id = NextId(); identity.Cosmetic = false; identity.Deflected = false;
             PendingShot shot = new PendingShot(); shot.Actor = s_active; shot.Projectile = projectile; shot.Prefab = prefab; s_shots.Add(shot);
         }
         static void ReadEnemyFx(BinaryReader r)
         {
+            if (IgnoreIncomingNet()) return;
             Actor a = ReadId(r); uint epoch = r.ReadUInt32(); ulong id = r.ReadUInt64(); string name = r.ReadString();
             Vector3 position = ReadVector(r); Quaternion rotation = new Quaternion(r.ReadSingle(), r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
             float damage = r.ReadSingle();
@@ -1306,13 +1347,24 @@ namespace OriCoop
             static void Prefix(Projectile __instance)
             {
                 ProjectileIdentity tag = __instance.GetComponent<ProjectileIdentity>();
-                if (tag != null) { s_copies.Remove(tag); tag.Id = 0; tag.Cosmetic = false; tag.Expires = 0; }
+                if (tag != null) { s_copies.Remove(tag); tag.Id = 0; tag.Cosmetic = false; tag.Deflected = false; tag.Expires = 0; }
             }
         }
         [HarmonyPatch(typeof(Projectile), "OnRecieveDamage")]
         static class PuppetProjectileAttack
         {
-            static bool Prefix(Damage damage) { return !Active || s_applying || !Stamp(damage).Puppet; }
+            static bool Prefix(Projectile __instance, Damage damage)
+            {
+                if (!Active || s_applying || damage == null) return true;
+                if (Stamp(damage).Puppet) return false;
+                if (EnemyOwnership.IsDeflectDamageType((int)damage.Type))
+                {
+                    ProjectileIdentity tag = __instance.GetComponent<ProjectileIdentity>();
+                    if (tag == null) tag = __instance.gameObject.AddComponent<ProjectileIdentity>();
+                    tag.Deflected = true;
+                }
+                return true;
+            }
         }
         [HarmonyPatch(typeof(ProjectileSpawner), "SpawnProjectile")]
         static class SpawnerContext
@@ -1349,6 +1401,7 @@ namespace OriCoop
         }
         static void ReadShot(BinaryReader r)
         {
+            if (IgnoreIncomingNet()) return;
             Actor a = ReadId(r); EnemyShot shot = EnemyWire.ReadShot(r); uint epoch = shot.Epoch; ulong id = shot.Id; string key = shot.Prefab;
             Vector3 pos = FromWire(shot.Position), velocity = FromWire(shot.Velocity);
             float gravity = shot.Gravity, lifetime = shot.Lifetime, damage = shot.Damage; DamageType type = (DamageType)shot.Type;
@@ -1361,14 +1414,18 @@ namespace OriCoop
                 GameObject go = InstantiateUtility.Instantiate(prefab, pos, Quaternion.identity) as GameObject; if (go == null) return;
                 Projectile p = go.GetComponent<Projectile>(); p.SpeedVector = velocity; p.Gravity = gravity; p.MaximumLiveTime = lifetime; p.Owner = a.Entity == null ? null : a.Entity.gameObject;
                 ProjectileIdentity tag = go.GetComponent<ProjectileIdentity>(); if (tag == null) tag = go.AddComponent<ProjectileIdentity>();
-                tag.Id = id; tag.Cosmetic = true; tag.Expires = Now + Mathf.Max(0.1f, lifetime); s_copies.Add(tag);
+                tag.Id = id; tag.Cosmetic = true; tag.Deflected = false; tag.Expires = Now + Mathf.Max(0.1f, lifetime); s_copies.Add(tag);
                 DamageDealer dealer = go.GetComponent<DamageDealer>(); if (dealer != null) { dealer.Damage = damage; dealer.DamageType = type; }
             }
             finally { s_spawning = false; }
         }
         static ProjectileIdentity ProjectileTag(Damage d) { return d.Sender == null ? null : d.Sender.GetComponentInParent<ProjectileIdentity>(); }
         // Called by the narrow P2 touch exception. All other online trigger policy remains unchanged.
-        public static bool ProjectileTouch(Component c) { return Active && c != null && c.GetComponentInParent<ProjectileIdentity>() != null; }
+        public static bool ProjectileTouch(Component c)
+        {
+            ProjectileIdentity tag = Active && c != null ? c.GetComponentInParent<ProjectileIdentity>() : null;
+            return EnemyOwnership.ShouldForwardProjectileTouch(tag != null, tag == null ? 0UL : tag.Id);
+        }
         [HarmonyPatch(typeof(SeinDamageReciever), "OnRecieveDamage")]
         static class ProjectileVictim
         {
@@ -1394,11 +1451,14 @@ namespace OriCoop
                 if (!Active) return true; ProjectileIdentity tag = __instance.GetComponentInParent<ProjectileIdentity>();
                 if (tag == null || !tag.Cosmetic) return true;
                 SeinDamageReciever victim = target == null ? null : target.GetComponent<SeinDamageReciever>();
-                return victim != null && !s_host.BelongsToP2(victim);
+                bool targetIsEnemy = victim == null && target != null && target.GetComponentInParent<Enemy>() != null;
+                return EnemyOwnership.ShouldAllowCosmeticDamage(true, tag.Deflected, victim != null,
+                    victim != null && s_host.BelongsToP2(victim), targetIsEnemy);
             }
         }
         static void ReadOriHit(BinaryReader r)
         {
+            if (IgnoreIncomingNet()) return;
             int victim = r.ReadByte(); ulong id = r.ReadUInt64(); Damage d = ReadDamage(r);
             SeinCharacter localVictim = s_host.LocalAt(victim);
             if (localVictim == null)
@@ -1508,7 +1568,7 @@ namespace OriCoop
             if (DifficultyController.Instance != null && s_difficulty != DifficultyController.Instance.Difficulty)
             { s_difficulty = DifficultyController.Instance.Difficulty; Services.Log.Info("E3T difficulty=" + s_difficulty); }
             if (Local == null && s_pins.Count > 0 && !CutsceneRespawn.Off) ReleasePins();
-            if (!Services.Session.Ready || Local == null) return;
+            if (!Services.Session.Ready || Local == null || Reloading) return;
             // T-183: not while this PC runs or mirrors a story. The partner's position then comes from that same story
             // (the spirit tree's 03 moves Ori to the world map); streaming its scene enabled worldMapSpiritTree before
             // this PC's own 03 registered "spiritTreeWorldMap", so the scene's TriggerByString (SceneEnabledAfterSerialize)
@@ -1848,6 +1908,25 @@ namespace OriCoop
                 Damage received = ReadDamageValue(new BinaryReader(damageBytes), null);
                 if (received.Amount != 3f || received.Type != DamageType.SpiritFlame || received.Force.x != 1 || received.Force.y != 2
                     || damageBytes.Position != damageBytes.Length) throw new Exception("damage wire amount/type/force");
+                if ((int)DamageType.Projectile != EnemyOwnership.DamageProjectile
+                    || (int)DamageType.Enemy != EnemyOwnership.DamageEnemy
+                    || (int)DamageType.SpiritFlame != EnemyOwnership.DamageSpiritFlame
+                    || (int)DamageType.Bash != EnemyOwnership.DamageBash
+                    || (int)DamageType.Grenade != EnemyOwnership.DamageGrenade
+                    || (int)DamageType.Stomp != EnemyOwnership.DamageStomp
+                    || (int)DamageType.StompBlast != EnemyOwnership.DamageStompBlast
+                    || (int)DamageType.SpiritFlameSplatter != EnemyOwnership.DamageSpiritFlameSplatter
+                    || (int)DamageType.LevelUp != EnemyOwnership.DamageLevelUp
+                    || (int)DamageType.ChargeFlame != EnemyOwnership.DamageChargeFlame)
+                    throw new Exception("damage enum constant mismatch");
+                if (!PlayerDamage(DamageType.Projectile) || PlayerDamage(DamageType.Enemy))
+                    throw new Exception("player damage type table");
+                MemoryStream projBytes = new MemoryStream(); BinaryWriter projWriter = new BinaryWriter(projBytes);
+                WriteDamage(projWriter, new Damage(5f, new Vector2(-1, 0), Vector3.zero, DamageType.Projectile, null));
+                projWriter.Flush(); projBytes.Position = 0;
+                Damage projReceived = ReadDamageValue(new BinaryReader(projBytes), null);
+                if (projReceived.Amount != 5f || projReceived.Type != DamageType.Projectile || projBytes.Position != projBytes.Length)
+                    throw new Exception("projectile damage wire round trip");
                 ProtocolSelfTestFailure = ""; return true;
             }
             catch (Exception e) { ProtocolSelfTestFailure = e.GetType().Name + ": " + e.Message; return false; }

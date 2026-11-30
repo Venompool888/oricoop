@@ -1189,6 +1189,8 @@ namespace OriCoop
             Plugin.Teleport(P2, P1.Position + new Vector3(1.5f, 0f, 0f));
             yield return StartCoroutine(Wait(2f));
             Check(P2Hud.Visible, "hud: P2 name tag shown in gameplay");
+            Check(GameObject.Find("OriCoop_SeatRing_P1") == null && GameObject.Find("OriCoop_SeatRing_P2") == null,
+                "hud: seat foot rings are not created in gameplay");
             Ori comp = P2Context.P2Companion;
             Check(comp != null && comp.gameObject.activeInHierarchy, "companion: P2 has an active companion");
             // Companion on screen, from real pixels: P2's companion renderers off vs on, count new bright blue-white pixels.
@@ -1232,8 +1234,6 @@ namespace OriCoop
             UI.Menu.ShowMenuScreen();
             yield return StartCoroutine(Wait(1.2f));
             Check(!P2Hud.Visible, "hud: hidden while the pause menu is open");
-            Check(GameObject.Find("OriCoop_SeatRing_P1") == null && GameObject.Find("OriCoop_SeatRing_P2") == null,
-                "hud: player rings hide with the native pause menu");
             Shot("visual_pause");
             UI.Menu.HideMenuScreen();
             yield return StartCoroutine(Wait(2f));
@@ -1823,7 +1823,7 @@ namespace OriCoop
                 {
                     SeinCharacter ori = seats.OriOf(seat);
                     Check(FourPlayerVisible(ori, cam, now), "fourplayer: P" + seat + " exists, is active and visible inside the camera view");
-                    Check(SeatRingMatches(ori, seat), "fourplayer: P" + seat + " has its own coloured ring at its feet");
+                    Check(GameObject.Find("OriCoop_SeatRing_P" + seat) == null, "fourplayer: P" + seat + " has no seat foot ring");
                 }
 
                 float allowed = Rules.LocalEdgeWall.OfflineWidth(max.x, CoopCamera.EdgeMargin, plugin.GroupLeash);
@@ -1905,19 +1905,6 @@ namespace OriCoop
                     UnityEngine.Object.Destroy(platform);
                 }
             }
-        }
-
-        static bool SeatRingMatches(SeinCharacter ori, int seat)
-        {
-            GameObject go = GameObject.Find("OriCoop_SeatRing_P" + seat);
-            if (go == null || ori == null || go.GetComponent<MeshRenderer>() == null || !go.GetComponent<MeshRenderer>().enabled) return false;
-            MeshFilter filter = go.GetComponent<MeshFilter>();
-            if (filter == null || filter.sharedMesh == null || filter.sharedMesh.colors.Length < 2) return false;
-            Color actual = filter.sharedMesh.colors[1], expected = Roles.ColorOf(seat);
-            Vector3 centre = P2Hud.GuiCamera().WorldToScreenPoint(go.transform.position);
-            Vector3 foot = UI.Cameras.Current.Camera.WorldToScreenPoint(ori.Position + Vector3.down * 0.35f);
-            return actual.a > 0.01f && Mathf.Abs(actual.r - expected.r) < 0.02f && Mathf.Abs(actual.g - expected.g) < 0.02f
-                && Mathf.Abs(actual.b - expected.b) < 0.02f && Vector2.Distance(centre, foot) < 5f;
         }
 
         IEnumerator FourPlayerRevives(Vector3 ground, SeinCharacter[] oris)

@@ -55,6 +55,8 @@ namespace OriCoop
         public static int Adopted, Fizzles, MovedToForce, ForceRearms;
         static GameText s_top, s_bottom, s_leave;
         static GlowRing s_ring;
+        static bool s_promptShown, s_promptHasKeys;
+        static float s_promptX, s_promptY;
         public static string LocalGateKey { get; private set; }
         public static int LastCount, LastTotal;
         public static float HoldProgress
@@ -272,8 +274,8 @@ namespace OriCoop
             string key = StorySync.ComponentKey(component);
             if (seat == 0 || s_table.RecentlyFired(key, Now) || !IsHost && DroppedByHost.Contains(key)) return;
             Gate gate = Get(key); Attach(gate, component);
-            if (gate.Unloading) return;
-            gate.Local = true;
+            if (gate.Unloading || WaitForSeat(seat, ori).State.CoolingDown(Now)) return;
+            gate.Local = true; gate.LeftAt = -1f;
             LocalPresence(gate, Players.LocalSeats, seat);
         }
         // Reports each of this PC's seats; returns whether any of them is inside.
@@ -313,8 +315,8 @@ namespace OriCoop
             foreach (int seat in Players.LocalSeats)
             {
                 SeinCharacter ori = Players.OriOf(seat);
-                if (!CanUseGate(ori) || !Inside(gate, ori.Position)) continue;
-                gate.Local = true; Adopted++;
+                if (!CanUseGate(ori) || WaitForSeat(seat, ori).State.CoolingDown(Now) || !Inside(gate, ori.Position)) continue;
+                gate.Local = true; gate.LeftAt = -1f; Adopted++;
                 Plugin.Log.LogInfo("gate joined by standing in it key=" + gate.Key + " seat=" + seat);
                 return true;
             }
@@ -450,7 +452,7 @@ namespace OriCoop
             }
             Fires++; Log("fire", gate.Key, Players.LocalSeat, gate.Count, gate.Total);
             gate.AppliedAt = Now; s_pullUntil = gate.AppliedAt + PullLead;
-            gate.Local = gate.Inside = false; gate.Count = 0; gate.EmptyUntil = 0f;
+            gate.Local = gate.Inside = false; gate.LeftAt = -1f; gate.Count = 0; gate.EmptyUntil = 0f;
             Array.Clear(gate.SeatIn, 0, gate.SeatIn.Length); Array.Clear(gate.SeatSent, 0, gate.SeatSent.Length);
             if (gate.Pillars != null) { gate.Pillars.Destroy(); gate.Pillars = null; }
             if (LocalGateKey == gate.Key) { Select(null); Hide(); }
@@ -686,10 +688,13 @@ namespace OriCoop
             BottomText = gate.Missing == 0 ? L10n.F("gate.count", LastCount, LastTotal)
                 : L10n.F("gate.wait", MissingPlayers(gate.Missing), LastCount, LastTotal);
             Camera game = UI.Cameras.Current != null ? UI.Cameras.Current.Camera : null;
-            Vector3 view = game != null ? game.WorldToViewportPoint(point + new Vector3(0f, 2f, 0f)) : new Vector3(0.5f, 0.5f, 0f);
+            Vector3 view = game != null ? game.WorldToViewportPoint(point + new Vector3(0f, 2.8f, 0f)) : new Vector3(0.5f, 0.5f, 0f);
             float x = Mathf.Clamp(view.x, 0.31f, 0.69f), y = Mathf.Clamp(view.y, 0.15f, 0.85f);   // T-255: room for the force line above at native size
             if (s_bottom.SetText(BottomText)) s_bottom.PlaceViewport(x, y, GameText.PromptHeight, 0.6f);
-            if (Waits[seat] == null || Waits[seat].State.Key != gate.Key) { HideKeys(); return; }
+            s_promptShown = true; s_promptX = x; s_promptY = y;
+            bool locked = Waits[seat] != null && Waits[seat].State.Key == gate.Key;
+            s_promptHasKeys = locked;
+            if (!locked) { HideKeys(); return; }
 
             if (s_top == null) s_top = new GameText("OriCoop_GateForce") { LightGateBacking = true };
             if (s_leave == null) s_leave = new GameText("OriCoop_GateLeave") { LightGateBacking = true };
@@ -700,7 +705,18 @@ namespace OriCoop
             LeaveText = L10n.F("gate.leave", primary ? ButtonIconUtility.GetButtonString(PlayerInput.Instance.SoulFlame) : keyboard ? "<icon>H</>" : "<icon>f</>");
             if (s_top.SetText(TopText)) s_top.PlaceViewport(x, y + 0.08f, GameText.PromptHeight, 0.6f);   // T-255: native size (was 0.028, half the native hint)
             if (s_leave.SetText(LeaveText)) s_leave.PlaceViewport(x, y - 0.08f, GameText.PromptHeight, 0.6f);
-            s_ring.Place(point + new Vector3(3.3f, 2.2f, 0f), 0.08f, HoldProgress, 1f);
+            s_ring.Place(point + new Vector3(3.3f, 2.8f, 0f), 0.08f, HoldProgress, 1f);
+        }
+        // Viewport overlap check against the currently displayed gate prompt stack (T-272) so overhead
+        // player nameplates yield cleanly when they intersect the gate prompt area.
+        internal static bool OverlapsPrompt(float vpX, float vpY)
+        {
+            if (!s_promptShown) return false;
+            const float halfW = 0.24f;
+            if (Mathf.Abs(vpX - s_promptX) > halfW) return false;
+            float halfH = s_promptHasKeys ? 0.125f : 0.045f;
+            float nameTop = vpY + 0.045f, nameBottom = vpY - 0.005f;
+            return nameTop >= s_promptY - halfH && nameBottom <= s_promptY + halfH;
         }
         internal static bool WaitPromptOnScreen() { return s_bottom != null && s_bottom.OnScreen(false); }
         internal static bool ForcePromptOnScreen() { return s_top != null && s_top.OnScreen(false) && s_top.OnScreen(true); }
@@ -758,6 +774,7 @@ namespace OriCoop
         }
         static void Hide()
         {
+            s_promptShown = false;
             BottomText = "";
             if (s_bottom != null) s_bottom.Hide();
             HideKeys();

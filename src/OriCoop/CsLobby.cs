@@ -98,7 +98,7 @@ namespace OriCoop
             int rtt = NetPlay.RttMs > 0f ? (int)(NetPlay.RttMs + 0.5f) : -1;
             foreach (int seat in c.Seats) s_scratch.Add(new CsLobbySeatState { Seat = (byte)seat, Ready = s_state.LocalReady, RttMs = rtt });
             if (s_scratch.Count == 0) return false;
-            string summary = IsManager ? LocalSummary : "";
+            string summary = IsManager ? (LocalSummary.Length > 0 ? LocalSummary : s_state.RoomSummary) : "";
             bool playing = Playing;
             Services.Net.Send(CsLobbyWire.MsgLobbyState, true, w => CsLobbyWire.WriteState(w, s_scratch, summary, playing));
             return true;

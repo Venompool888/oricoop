@@ -131,6 +131,7 @@ namespace OriCoop.Authority
                 Nick = Arbiter.ClampUtf8(SteamTransport.LocalPersonaName ?? "", Arbiter.MaxTextBytes) };
             CServerClient c = new CServerClient(ep, mode, code,
                 rejoin ? s_lastToken : null, 1, new CsIdentity[] { self });
+            c.ProtectInGameArbiter = true;
             c.RejoinFallsBackToJoin = rejoin;
             c.RejoinCreated = rejoin && s_lastCreated;
             c.Private = RoomServiceSession;   // T-173 (review F10): its room info never reaches the public room list
@@ -145,6 +146,7 @@ namespace OriCoop.Authority
                 s_seated = true;
                 NetPlay.RoomCodeOverride = c.Code;
                 s_lastCode = c.Code; s_lastToken = c.Token; s_lastCreated = c.Created;
+                c.ObserveLocalStatus(NetPlay.LocalInGameplay());
                 NetPlay.AssignSeat(c.PrimarySeat);
                 NetPlay.HostOverride = c.IsArbiter;
                 Plugin.Log.LogInfo("cserver: seat P" + seat + ", room code " + c.Code + (c.IsArbiter ? ", legacy arbiter" : ""));
@@ -152,8 +154,8 @@ namespace OriCoop.Authority
             c.ArbiterChanged += delegate(int seat)
             {
                 NetPlay.HostOverride = c.IsArbiter;
-                ProgressSync.ObserveAuthority(seat);
-                Plugin.Log.LogInfo("cserver: legacy arbiter is now P" + seat);
+                if (seat > 0) ProgressSync.ObserveAuthority(seat);
+                Plugin.Log.LogInfo(seat > 0 ? "cserver: legacy arbiter is now P" + seat : "cserver: legacy arbiter pending remote status");
             };
             c.SeatOffline += delegate(int seat) { if (seat != c.Seat) NetPlay.RemoteLeft(seat); };
             c.LastDeviceInRoom += delegate { if (c == s_client) CoopSaves.RecordLastRoomPlayer(); };
@@ -200,6 +202,18 @@ namespace OriCoop.Authority
             AuthoritySource.UseServer(c.Authority, c.Receive);
             Plugin.Log.LogInfo("cserver: connecting (" + (rejoin ? "rejoin " + code : isHost ? "new room" : "join " + code) + ")");
             return c.Peer;
+        }
+
+        internal static void ObserveLocalStatus(bool inGameplay)
+        {
+            CServerClient c = s_client;
+            if (c != null) c.ObserveLocalStatus(inGameplay);
+        }
+
+        internal static void ObserveRemoteStatus(int seat, bool inGameplay)
+        {
+            CServerClient c = s_client;
+            if (c != null) c.ObserveRemoteStatus(seat, inGameplay);
         }
 
         internal static void TickOwnerNotice()

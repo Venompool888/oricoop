@@ -281,6 +281,7 @@ namespace OriCoop
             s_root = null; s_mgr = null; s_items.Clear(); s_itemBoxes.Clear(); s_baseCurves.Clear();
             s_itemPositions.Clear(); s_itemSizes.Clear(); s_listTop = 0;
             s_fromTitle = false; s_onTitle = false; s_settle = false; s_soundIndex = -1;
+            s_joinProceed.Reset();
             s_roomEntry = RoomEntryKind.None; s_myRoomsJoinPage = MyRoomsPages.Page.None;
             RestoreSlotTexts();
         }
@@ -512,6 +513,8 @@ namespace OriCoop
             SaveSlotsManager.BackupIndex = -1;
             s_fromNewGame = false;
         }
+
+        internal static bool CanHostFromRoom { get { return !s_onTitle && !s_fromNewGame; } }
 
         public static void OnlineProceed()
         {

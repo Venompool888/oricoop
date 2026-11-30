@@ -313,11 +313,51 @@ static partial class StoryTests
             Equal(false, StoryLedger<Run>.LocalEnded(r, true, true, true, 59.9f));
             Equal(true, StoryLedger<Run>.LocalEnded(r, true, true, true, 60f));
         });
+        Check("T-263 active native timeline outlasts 60 s cap (81 s Kuro), while stuck cutscenes still cap at 60 s", delegate {
+            Run kuro = new Run { Began = 0f, SawLock = true, SawTimeline = true };
+            Equal(false, StoryLedger<Run>.LocalEnded(kuro, true, false, false, true, 60f));
+            Equal(false, StoryLedger<Run>.LocalEnded(kuro, false, false, false, true, 60f));   // active timeline keeps story alive
+            Equal(false, StoryLedger<Run>.LocalEnded(kuro, true, false, false, true, 81f));
+            Equal(false, StoryLedger<Run>.TimedOut(kuro, true, 81f));
+            // Timeline finishes at 81.2 s and unlocks: ends cleanly with completed = !TimedOut = true
+            Equal(true, StoryLedger<Run>.LocalEnded(kuro, false, false, false, false, 81.2f));
+            Equal(false, StoryLedger<Run>.TimedOut(kuro, false, 81.2f));
+            // Stuck timeline safety cap at 300 s
+            Equal(false, StoryLedger<Run>.LocalEnded(kuro, true, false, false, true, 299.9f));
+            Equal(true, StoryLedger<Run>.LocalEnded(kuro, true, false, false, true, 300f));
+            Equal(true, StoryLedger<Run>.TimedOut(kuro, true, 300f));
+            // Genuinely stuck cutscene without an active timeline still times out at 60 s
+            Run stuck = new Run { Began = 0f, SawLock = true };
+            Equal(false, StoryLedger<Run>.LocalEnded(stuck, true, false, false, false, 59.9f));
+            Equal(true, StoryLedger<Run>.LocalEnded(stuck, true, false, false, false, 60f));
+            Equal(true, StoryLedger<Run>.TimedOut(stuck, false, 60f));
+        });
+        Check("T-263 native timeline active predicate covers boundaries and invalid inputs", delegate {
+            Equal(true, NativeTimelineRule.IsActive(true, true, true, false, 81.2f, true, 1f, 60f));
+            Equal(true, NativeTimelineRule.IsActive(true, true, true, false, 81.2f, true, -1f, 10f));
+            Equal(false, NativeTimelineRule.IsActive(true, true, true, false, 81.2f, true, 1f, 81.2f));
+            Equal(false, NativeTimelineRule.IsActive(true, true, true, false, 81.2f, true, -1f, 0f));
+            Equal(false, NativeTimelineRule.IsActive(true, true, true, false, 81.2f, false, 1f, 10f));
+            Equal(false, NativeTimelineRule.IsActive(true, true, true, true, 81.2f, true, 1f, 10f));
+            Equal(false, NativeTimelineRule.IsActive(true, false, true, false, 81.2f, true, 1f, 10f));
+            Equal(false, NativeTimelineRule.IsActive(true, true, false, false, 81.2f, true, 1f, 10f));
+            Equal(false, NativeTimelineRule.IsActive(false, true, true, false, 81.2f, true, 1f, 10f));
+            Equal(false, NativeTimelineRule.IsActive(true, true, true, false, 0f, true, 1f, 0f));
+            Equal(false, NativeTimelineRule.IsActive(true, true, true, false, 81.2f, true, 0f, 10f));
+            Equal(false, NativeTimelineRule.IsActive(true, true, true, false, float.NaN, true, 1f, 10f));
+            Equal(false, NativeTimelineRule.IsActive(true, true, true, false, 81.2f, true, 1f, float.PositiveInfinity));
+        });
         Check("story deferred end timeout", delegate {
             Run r = new Run { Began = 1f, EndAt = 2f };
             Equal(false, StoryLedger<Run>.RemoteFinished(r, true, 11.99f));
             Equal(true, StoryLedger<Run>.RemoteFinished(r, true, 12f));
             Equal(true, StoryLedger<Run>.RemoteFinished(r, false, 3f));
+        });
+        Check("T-263 remote story does not time out at 60 s while sender plays an 81 s cutscene", delegate {
+            Run r = new Run { Began = 0f, EndAt = -1f };
+            Equal(false, StoryLedger<Run>.RemoteFinished(r, false, 60f));
+            Equal(false, StoryLedger<Run>.RemoteFinished(r, false, 81f));
+            Equal(true, StoryLedger<Run>.RemoteFinished(r, false, 300f));
         });
         Check("story delayed resolve retries on clock", delegate {
             Clock c = new Clock(); Run r = new Run { Began = 1f }; c.RealTime = 1.74f;

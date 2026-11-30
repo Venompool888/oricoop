@@ -100,6 +100,15 @@ namespace OriCoop
         {
             if (s_linkRegistered) return;
             s_linkRegistered = true;
+            SpiritWellGuard.AnyLocalPlayerNear = delegate(Vector3 pos, float radius)
+            {
+                SeinCharacter own = OwnOri;
+                if (own != null && Vector3.Distance(pos, own.Position) <= radius) return true;
+                foreach (Puppet p in Players.Remotes)
+                    if (p != null && p.IsLocal && p.Sein != null && Vector3.Distance(pos, p.Sein.Position) <= radius)
+                        return true;
+                return false;
+            };
             Services.Net.On(MsgRoomLink, OnNetRoomLink);
             Services.Net.PlayerLeft += delegate(int seat) { ReviveWire.Link ignored; s_offers.Take(seat, out ignored); };
             Services.Net.SessionEnded += ResetLinkState;

@@ -15,3 +15,7 @@ OriCoop\Story\MirrorStarts.cs
 OriCoop\Story\SceneTripRule.cs
 OriCoop\Story\SessionEndRepair.cs
 OriCoop\Story\StoryControls.cs
+OriCoop\Story\IStoryHost.cs
+OriCoop\Rules\InfluenceCamera.cs
+OriCoop\OnlineCamera.cs
+OriCoop\StorySync.cs

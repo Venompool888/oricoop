@@ -40,7 +40,7 @@ namespace OriCoop
         static float s_editStartedAt;
         static string s_joinTarget = "";
         static string s_cserverBeginTarget = "";
-        static float s_connectedAt;
+        static readonly JoinProceedGate s_joinProceed = new JoinProceedGate();
         static string s_toastKey = "";
         static float s_toastUntil;
         static float s_nextRefresh;
@@ -436,7 +436,7 @@ namespace OriCoop
         {
             s_page = page;
             s_editing = false;
-            s_connectedAt = 0f;
+            s_joinProceed.Reset();
             s_toastUntil = 0f;
             s_listTop = 0;
             Relabel(focus);
@@ -573,7 +573,7 @@ namespace OriCoop
                 }
                 else if (JoinFailed && index == 0)
                 {
-                    s_connectedAt = 0f;
+                    s_joinProceed.Reset();
                     Plugin.Log.LogInfo("mode menu: retry join " + s_transport + " " + s_joinTarget);
                     if (s_transport == "steam" && SteamInviteHook.CanRetry) SteamInviteHook.Retry();
                     else if (s_transport == "cserver") BeginCServer(false, s_joinTarget);
@@ -698,10 +698,12 @@ namespace OriCoop
                 string typed = TypedChars();
                 if (typed.Length > 0) { StartEdit(IpMode ? s_mgr.Index : 0); Insert(typed); RefreshTexts(true); }
             }
-            if (s_page == PageJoin && NetPlay.PartnerHere)
+            if (s_page == PageJoin)
             {
-                if (s_connectedAt <= 0f) { s_connectedAt = Time.realtimeSinceStartup; RefreshTexts(true); }
-                else if (Time.realtimeSinceStartup - s_connectedAt >= 0.6f) { Proceed(); return; }
+                bool wasShown = s_joinProceed.ConnectedShown;
+                bool proceed = s_joinProceed.ShouldProceed(true, NetPlay.PartnerHere, OnlineRoomScreen.Visible, OnlineRoomScreen.Confirmed, Time.realtimeSinceStartup);
+                if (!wasShown && s_joinProceed.ConnectedShown) RefreshTexts(true);
+                if (proceed) { Proceed(); return; }
             }
             if (Time.realtimeSinceStartup >= s_nextRefresh) RefreshTexts(false);
         }

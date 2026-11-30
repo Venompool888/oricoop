@@ -305,7 +305,7 @@ namespace OriCoop.Story
         public int Sender;
         public float Began, NextResolve, EndAt = -1f, NextSceneLoad;
         public int SceneLoads;
-        public bool SawLock, Resolved, Watch, Skipped, SkipApplied, Classified = true;
+        public bool SawLock, SawTimeline, Resolved, Watch, Skipped, SkipApplied, Classified = true;
         public bool TripWait;   // T-185: its mirror start waits for this PC's own scene trip (SceneTripRule)
         public bool StartSent;   // T-212 (4): its start went out to the partners, so its end is owed to them
         public bool EndedEarly;  // T-212 (5): the sender's end arrived before the mirror could start here
@@ -373,6 +373,20 @@ namespace OriCoop.Story
         public void Clear() { manual.Clear(); timed.Clear(); nativeLock = false; }
         // T-235 trace: why input stays locked after a sequence ended.
         public string Describe() { return "manual=" + manual.Count + " timed=" + timed.Count + " native=" + nativeLock; }
+    }
+
+    // Pure check for whether a finite-duration native timeline (e.g. MasterTimelineSequence) is actively advancing.
+    internal static class NativeTimelineRule
+    {
+        public static bool IsActive(bool exists, bool enabled, bool activeInHierarchy, bool isLooping,
+            float duration, bool isPlaying, float speed, float currentTime)
+        {
+            if (!exists || !enabled || !activeInHierarchy || isLooping || !isPlaying) return false;
+            if (float.IsNaN(duration) || float.IsInfinity(duration) || duration <= 0f) return false;
+            if (float.IsNaN(speed) || float.IsInfinity(speed) || speed == 0f) return false;
+            if (float.IsNaN(currentTime) || float.IsInfinity(currentTime)) return false;
+            return speed > 0f ? currentTime < duration : currentTime > 0f;
+        }
     }
 
     internal enum StoryResolution { Retry, Drop, Watch }
@@ -478,13 +492,28 @@ namespace OriCoop.Story
             if (now - item.Began >= 2f) return !item.Classified && !off ? StoryResolution.Drop : StoryResolution.Watch;
             return StoryResolution.Retry;
         }
+        public const float StuckTimeout = 60f;
+        public const float ActiveTimelineTimeout = 300f;
+        public static bool TimedOut(T item, bool activeTimeline, float now)
+        {
+            float cap = activeTimeline || item.SawTimeline ? ActiveTimelineTimeout : StuckTimeout;
+            return now - item.Began >= cap;
+        }
         public static bool LocalEnded(T item, bool locked, bool running, float now)
-        { return now - item.Began >= 60f || (!locked && now - item.Began > 0.5f && (item.SawLock || !running)); }
+        { return now - item.Began >= StuckTimeout || (!locked && now - item.Began > 0.5f && (item.SawLock || !running)); }
         // T-196: a story sequence that still has a takeover step ahead (a lock, the letterbox, a story text) is not
         // over because no lock is on right now. Sein's pickup: "08 Sein Run To Target" releases its lock, "11 Lock
         // player input" comes one physics frame later; the story was declared over 0.9 s into a 22 s script.
         public static bool LocalEnded(T item, bool locked, bool running, bool takeoverAhead, float now)
-        { return now - item.Began >= 60f || !(running && takeoverAhead) && LocalEnded(item, locked, running, now); }
+        { return now - item.Began >= StuckTimeout || !(running && takeoverAhead) && LocalEnded(item, locked, running, now); }
+        // T-263: an active native timeline (e.g. ~81 s Kuro escape cutscene) outlasts the 60 s stuck-cutscene cap,
+        // while genuinely stuck cutscenes without an active timeline still time out at 60 s.
+        public static bool LocalEnded(T item, bool locked, bool running, bool takeoverAhead, bool activeTimeline, float now)
+        {
+            if (TimedOut(item, activeTimeline, now)) return true;
+            if (activeTimeline || running && takeoverAhead) return false;
+            return !locked && now - item.Began > 0.5f && (item.SawLock || !running);
+        }
         // index: the last action the sequence has run (ActionSequence.Index); lastTakeover: the index of its last
         // takeover action (-1: none).
         public static bool TakeoverAhead(bool running, int index, int lastTakeover) { return running && index < lastTakeover; }
@@ -501,6 +530,6 @@ namespace OriCoop.Story
         // remaining: mirrored stories still tracked after the ended one was removed.
         public static StoryCleanup Cleanup(int remaining) { return remaining <= 0 ? StoryCleanup.All : StoryCleanup.StoryOnly; }
         public static bool RemoteFinished(T item, bool running, float now)
-        { return now - item.Began >= 60f || item.EndAt >= 0 && (!running || now - item.EndAt >= 10f); }
+        { return now - item.Began >= ActiveTimelineTimeout || item.EndAt >= 0 && (!running || now - item.EndAt >= 10f); }
     }
 }

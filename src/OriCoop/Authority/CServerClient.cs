@@ -11,6 +11,12 @@ namespace OriCoop.Authority
         readonly UdpTransport transport;
         readonly List<int> seats = new List<int>();
         bool[] online = new bool[5];
+        bool[] statusKnown = new bool[5];
+        bool[] joinedInGame = new bool[5];
+        bool[] wasInGame = new bool[5];
+        bool localInGameplay;
+
+        public bool ProtectInGameArbiter { get; set; }
 
         public CServerClient(EndPoint server, byte mode, string code, byte[] token, ulong steam, string nick)
             : this(server, mode, code, token, 1, new CsIdentity[] { new CsIdentity { Steam = steam, Nick = nick } }) { }
@@ -113,7 +119,9 @@ namespace OriCoop.Authority
                         Code = message.Code;
                         Token = message.Token;
                         Created = m_request.Mode == 0 || (m_request.Mode == 2 && RejoinCreated);
+                        ApplyLocalStatus(localInGameplay, m_request.Mode == 2 && !UsedFallback);
                         if (SeatAssigned != null) SeatAssigned(Seat);
+                        UpdateArbiter();
                     }
                     else if (message.Result == 4 && RejoinFallsBackToJoin && m_request.Mode == 2 && !string.IsNullOrEmpty(m_request.Code))
                     {
@@ -146,10 +154,18 @@ namespace OriCoop.Authority
                         online[entry.Seat] = entry.Online;
                         taken[entry.Seat] = true; nicks[entry.Seat] = entry.Nick ?? "";
                     }
-                    int oldArbiter = ArbiterSeat;
-                    ArbiterSeat = 0;
                     for (int seat = 1; seat <= 4; seat++)
-                        if (online[seat]) { ArbiterSeat = seat; break; }
+                    {
+                        if (!online[seat])
+                        {
+                            statusKnown[seat] = false;
+                            joinedInGame[seat] = false;
+                            wasInGame[seat] = false;
+                        }
+                    }
+                    ApplyLocalStatus(localInGameplay, m_request.Mode == 2 && !UsedFallback);
+                    int oldArbiter = ArbiterSeat;
+                    ArbiterSeat = ResolveArbiter(oldArbiter);
                     // The initial solo roster is not a departure. Capture the bound save before SeatOffline
                     // ends the game session (and resets its slot) or changes which player is the host.
                     if (PrimarySeat != 0 && previous[PrimarySeat] && online[PrimarySeat] && HasRemoteDevice(previous)
@@ -170,6 +186,82 @@ namespace OriCoop.Authority
                     Authority.Receive(csMessage);
                     break;
             }
+        }
+
+        public void ObserveLocalStatus(bool inGameplay)
+        {
+            localInGameplay = inGameplay;
+            if (ApplyLocalStatus(inGameplay, m_request.Mode == 2 && !UsedFallback)) UpdateArbiter();
+        }
+
+        public void ObserveRemoteStatus(int seat, bool inGameplay)
+        {
+            if (seat < 1 || seat > 4 || seats.Contains(seat) || !online[seat]) return;
+            bool changed = !statusKnown[seat] || (inGameplay && !wasInGame[seat]);
+            if (!statusKnown[seat])
+            {
+                statusKnown[seat] = true;
+                joinedInGame[seat] = inGameplay;
+            }
+            if (inGameplay) wasInGame[seat] = true;
+            if (changed) UpdateArbiter();
+        }
+
+        bool ApplyLocalStatus(bool inGameplay, bool initialReconnect)
+        {
+            bool changed = false;
+            foreach (int seat in seats)
+            {
+                if (seat < 1 || seat > 4) continue;
+                if (!statusKnown[seat])
+                {
+                    statusKnown[seat] = true;
+                    joinedInGame[seat] = initialReconnect && inGameplay;
+                    changed = true;
+                }
+                if (inGameplay && !wasInGame[seat])
+                {
+                    wasInGame[seat] = true;
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
+        void UpdateArbiter()
+        {
+            if (!ProtectInGameArbiter) return;
+            int oldArbiter = ArbiterSeat;
+            ArbiterSeat = ResolveArbiter(oldArbiter);
+            if (oldArbiter != ArbiterSeat && ArbiterChanged != null) ArbiterChanged(ArbiterSeat);
+        }
+
+        int ResolveArbiter(int previous)
+        {
+            if (!ProtectInGameArbiter)
+            {
+                for (int seat = 1; seat <= 4; seat++)
+                    if (online[seat]) return seat;
+                return 0;
+            }
+            // Keep an already-active in-game arbiter unless a lower seat joined already in gameplay (e.g. brief reconnect).
+            if (previous >= 1 && previous <= 4 && online[previous] && wasInGame[previous])
+            {
+                for (int seat = 1; seat < previous; seat++)
+                    if (online[seat] && joinedInGame[seat]) return seat;
+                return previous;
+            }
+            for (int seat = 1; seat <= 4; seat++)
+                if (online[seat] && wasInGame[seat]) return seat;
+            // A non-creator menu joiner waits for initial peer statuses before claiming arbiter over an online peer.
+            if (PrimarySeat != 0 && !Created && !wasInGame[PrimarySeat])
+            {
+                for (int seat = 1; seat <= 4; seat++)
+                    if (online[seat] && !seats.Contains(seat) && !statusKnown[seat]) return 0;
+            }
+            for (int seat = 1; seat <= 4; seat++)
+                if (online[seat]) return seat;
+            return 0;
         }
 
         void RequireLocal(int seat)

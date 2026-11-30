@@ -490,7 +490,8 @@ namespace OriCoop
 
         public static void StartGuestNoSlot(string why)
         {
-            if (s_guestStarted || !NetPlay.Enabled || NetPlay.IsHost) return;
+            if (s_guestStarted || !NetPlay.Enabled) return;
+            if (NetPlay.IsHost) { Plugin.Log.LogWarning("title menu: StartGuestNoSlot skipped while IsHost=true (" + why + ")"); return; }
             if (OnlineRoomScreen.BeforeProceed(delegate { StartGuestNoSlot(why); })) return;
             s_guestAborts = GuestJoin.Aborts;
             if (!GuestJoin.BeginNoSlot())

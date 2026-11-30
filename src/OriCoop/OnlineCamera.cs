@@ -96,6 +96,8 @@ namespace OriCoop
             GameController gc = GameController.Instance;
             if (gc == null || gc.GameplaySuspended || gc.InputLocked || gc.IsLoadingGame) return true;
             if (cam.IsSuspended || cam.Motion != GameplayCamera.MotionType.Chase) return true;
+            CameraPuppetController puppet = cam.Controller != null ? cam.Controller.PuppetController : null;
+            if (puppet != null && puppet.CinematicPuppet != null && puppet.Tween > 0.01f) return true;
             return false;
         }
 

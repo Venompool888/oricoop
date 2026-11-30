@@ -928,6 +928,7 @@ namespace OriCoop
             if (!Connected || WaitingForSeat) return;
 
             bool inGame = LocalInGameplay() && !TestLoading;   // TestLoading: as while loading, also drop the puppets here
+            if (s_factorySession) Authority.CServerLink.ObserveLocalStatus(inGame);
             bool shown = inGame && !TestReportLoading;   // what the others are told
             string scene = LocalScene(shown);
             if (shown != s_sentInGameplay || scene != s_sentScene || s_statusDirty)
@@ -1025,6 +1026,7 @@ namespace OriCoop
             else if (type == MsgStatus)
             {
                 remote.InGameplay = r.ReadBoolean(); remote.Scene = r.ReadString(); remote.LastStatus = m;
+                if (s_factorySession) Authority.CServerLink.ObserveRemoteStatus(Sender, remote.InGameplay);
                 Plugin.Log.LogInfo("net: P" + Sender + " " + (remote.InGameplay ? "in gameplay (" + remote.Scene + ")" : "not in gameplay"));
                 if (!remote.InGameplay) ClearStream(remote);
                 CopyDeviceStatus(remote);

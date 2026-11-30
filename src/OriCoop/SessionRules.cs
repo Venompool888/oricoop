@@ -24,9 +24,15 @@ namespace OriCoop
         }
         static readonly ScreenDebts<MenuScreenManager, ScreenDebt> Menus = new ScreenDebts<MenuScreenManager, ScreenDebt>();
         static readonly ScreenDebts<ResumeGameController, ScreenDebt> Focus = new ScreenDebts<ResumeGameController, ScreenDebt>();
+        sealed class BashDebt
+        {
+            public bool Vanilla;
+            public List<ISuspendable> TargetHeld;
+        }
+        static readonly ScreenDebts<SeinBashAttack, BashDebt> Bashes = new ScreenDebts<SeinBashAttack, BashDebt>();
         static bool s_paused, s_hold, s_ended;
         static readonly MenuReport s_report = new MenuReport();
-        public static int SkippedPopupSuspends, SkippedMenuSuspends;
+        public static int SkippedPopupSuspends, SkippedMenuSuspends, SkippedBashSuspends;
         // ORICOOP_NOPAUSE_OFF=1: screens pause online again.
         static readonly bool NoPauseOff = Environment.GetEnvironmentVariable("ORICOOP_NOPAUSE_OFF") == "1";
         internal static bool NoPause { get { return Online && !NoPauseOff && !s_ended; } }
@@ -150,6 +156,7 @@ namespace OriCoop
             if (!NoPause) return;
             foreach (var pair in Menus.CurrentSnapshot()) SkipNativeSuspends(pair.Value);
             foreach (var pair in Focus.CurrentSnapshot()) SkipNativeSuspends(pair.Value);
+            foreach (var pair in Bashes.CurrentSnapshot()) IsolateBash(pair.Key, pair.Value);
             CoopMenu.SessionPauseChanged(true);
             StartLivePopups();
             RefreshMenu();
@@ -276,11 +283,24 @@ namespace OriCoop
         {
             SubsystemGuard.Run("SessionRules.ReleasePrunedScreen", () => SkipNativeSuspends(debt));
         }
+        static void ReleasePrunedBash(BashDebt debt)
+        {
+            SubsystemGuard.Run("SessionRules.ReleasePrunedBash", delegate
+            {
+                ReleaseBashDebt(debt);
+                if (debt != null && debt.Vanilla)
+                {
+                    debt.Vanilla = false;
+                    if (GameController.Instance != null) GameController.Instance.ResumeGameplay();
+                }
+            });
+        }
         static void PruneScreens()
         {
             Menus.Prune(screen => screen == null, ReleasePrunedScreen);
             if (Focus.Prune(screen => screen == null, ReleasePrunedScreen) > 0 && Focus.Count == 0)
                 ResumeGameController.IsGameSuspended = false;
+            Bashes.Prune(bash => bash == null, ReleasePrunedBash);
         }
         static readonly Action s_refreshMenu = RefreshMenu, s_respawnGuest = RespawnGuestIfDue;
         static readonly Action s_remotePause = ApplyRemotePause, s_screensTick = SessionScreens.Tick, s_closeInvalidScreens = CloseInvalidScreens;
@@ -355,10 +375,13 @@ namespace OriCoop
             Services.Log.Info("net: guest respawn without checkpoint at " + own.Position);
         }
         // Replace only the screen's call sites, passing its receiver after the native arguments.
-        static IEnumerable<CodeInstruction> Replace(IEnumerable<CodeInstruction> code, string original, string replacement, Type type = null)
+        static IEnumerable<CodeInstruction> Replace(IEnumerable<CodeInstruction> code, string original, string replacement, Type type = null, Type[] parameters = null)
         {
-            MethodInfo from = AccessTools.Method(type ?? typeof(SuspensionManager), original);
+            MethodInfo from = parameters != null
+                ? AccessTools.Method(type ?? typeof(SuspensionManager), original, parameters)
+                : AccessTools.Method(type ?? typeof(SuspensionManager), original);
             MethodInfo to = AccessTools.Method(typeof(SessionRules), replacement);
+            if (from == null || to == null) throw new InvalidOperationException("Missing screen hook target: " + original);
             bool found = false;
             foreach (CodeInstruction instruction in code)
             {
@@ -373,6 +396,107 @@ namespace OriCoop
                 yield return instruction;
             }
             if (!found) throw new InvalidOperationException("Missing screen hook: " + original);
+        }
+        static GameObject BashTargetRoot(SeinBashAttack bash)
+        {
+            if (bash == null) return null;
+            EntityTargetting entityTarget = bash.Target as EntityTargetting;
+            if (entityTarget != null && entityTarget.Entity != null) return entityTarget.Entity.gameObject;
+            Component target = bash.TargetAsComponent;
+            return target != null ? target.gameObject : null;
+        }
+        static void SuspendBashTarget(BashDebt d, GameObject targetRoot)
+        {
+            if (d == null || targetRoot == null) return;
+            HashSet<ISuspendable> targetSuspendables = new HashSet<ISuspendable>();
+            SuspensionManager.GetSuspendables(targetSuspendables, true, targetRoot);
+            if (targetSuspendables.Count == 0) return;
+            d.TargetHeld = new List<ISuspendable>(targetSuspendables.Count);
+            foreach (ISuspendable s in targetSuspendables)
+            {
+                if (s as Component == null) continue;
+                SuspensionManager.Suspend(s);
+                d.TargetHeld.Add(s);
+            }
+        }
+        static void ReleaseBashDebt(BashDebt d)
+        {
+            if (d == null || d.TargetHeld == null) return;
+            List<ISuspendable> held = d.TargetHeld;
+            d.TargetHeld = null;
+            foreach (ISuspendable s in held)
+                if (s as Component != null) SuspensionManager.Resume(s);
+        }
+        static void IsolateBash(SeinBashAttack bash, BashDebt d)
+        {
+            if (d == null || !d.Vanilla) return;
+            d.Vanilla = false;
+            if (GameController.Instance != null) GameController.Instance.ResumeGameplay();
+            if (bash != null) SuspendBashTarget(d, BashTargetRoot(bash));
+        }
+        // T-268 (#463): during online co-op, Bash freezes only the bashing player (via IsBashing)
+        // and the bashed target locally, without calling global GameController.SuspendGameplay().
+        static void BashSuspend(GameController controller, SeinBashAttack bash)
+        {
+            if (bash == null)
+            {
+                if (!NoPause && controller != null) controller.SuspendGameplay();
+                return;
+            }
+            BashDebt previous;
+            if (Bashes.TryGet(bash, out previous))
+            {
+                Bashes.Remove(bash, previous);
+                ReleaseBashDebt(previous);
+                if (previous.Vanilla && controller != null) controller.ResumeGameplay();
+            }
+            BashDebt d = new BashDebt();
+            if (NoPause)
+            {
+                SkippedBashSuspends++;
+                SuspendBashTarget(d, BashTargetRoot(bash));
+            }
+            else
+            {
+                d.Vanilla = true;
+                if (controller != null) controller.SuspendGameplay();
+            }
+            Bashes.Set(bash, d);
+        }
+        static void BashResumeCamera(HashSet<ISuspendable> suspendables, SeinBashAttack bash)
+        {
+            BashDebt d;
+            if (bash != null && Bashes.TryGet(bash, out d) && !d.Vanilla) return;
+            SuspensionManager.Resume(suspendables);
+        }
+        static void BashResume(GameController controller, SeinBashAttack bash)
+        {
+            BashDebt d;
+            if (bash == null || !Bashes.TryGet(bash, out d)) return;
+            Bashes.Remove(bash, d);
+            ReleaseBashDebt(d);
+            if (d.Vanilla && controller != null) controller.ResumeGameplay();
+        }
+        [HarmonyPatch(typeof(SeinBashAttack), "BeginBash")]
+        static class OpenBash
+        {
+            static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+            {
+                return Replace(
+                    Replace(instructions, "SuspendGameplay", "BashSuspend", typeof(GameController)),
+                    "Resume", "BashResumeCamera", typeof(SuspensionManager), new Type[] { typeof(HashSet<ISuspendable>) });
+            }
+        }
+        [HarmonyPatch]
+        static class CloseBash
+        {
+            static IEnumerable<MethodBase> TargetMethods()
+            {
+                yield return AccessTools.Method(typeof(SeinBashAttack), "JumpOffTarget", new Type[] { typeof(float) });
+                yield return AccessTools.Method(typeof(SeinBashAttack), "ExitBash");
+            }
+            static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+            { return Replace(instructions, "ResumeGameplay", "BashResume", typeof(GameController)); }
         }
         [HarmonyPatch(typeof(MenuScreenManager), "ShowMenuScreen", new Type[] { typeof(MenuScreenManager.Screens), typeof(bool) })]
         static class OpenMenu

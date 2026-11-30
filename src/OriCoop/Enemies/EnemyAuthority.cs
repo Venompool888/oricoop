@@ -286,5 +286,48 @@ namespace OriCoop.Enemies
             if (host && incomingEpoch == epoch) return 3;
             return 0;
         }
+
+        internal const int DamageProjectile = 5, DamageEnemy = 11, DamageSpiritFlame = 13, DamageBash = 14,
+            DamageGrenade = 15, DamageStomp = 17, DamageStompBlast = 18, DamageSpiritFlameSplatter = 22,
+            DamageLevelUp = 23, DamageChargeFlame = 25;
+
+        // T-266: Bash/deflect turns an enemy/trap projectile into a player attack (DamageType.Projectile).
+        internal static bool IsPlayerDamageType(int damageType)
+        {
+            return damageType == DamageSpiritFlame || damageType == DamageSpiritFlameSplatter
+                || damageType == DamageChargeFlame || damageType == DamageBash
+                || damageType == DamageStomp || damageType == DamageStompBlast
+                || damageType == DamageGrenade || damageType == DamageLevelUp
+                || damageType == DamageProjectile;
+        }
+
+        internal static bool IsDeflectDamageType(int damageType)
+        {
+            return damageType == DamageBash || damageType == DamageGrenade
+                || damageType == DamageChargeFlame || damageType == DamageStompBlast;
+        }
+
+        // Non-deflected projectiles from owner-only enemies or level traps are simulated locally on every PC,
+        // so a non-owner must not forward them as player hits.
+        internal static bool ShouldForwardHit(int damageType, bool hasProjectileSender, bool projectileDeflected)
+        {
+            if (!IsPlayerDamageType(damageType)) return false;
+            return damageType != DamageProjectile || !hasProjectileSender || projectileDeflected;
+        }
+
+        // A cosmetic projectile on a non-owner is normally blocked from hitting enemies because the owner
+        // simulates the un-deflected shot. Once deflected locally (e.g. Bash), only this PC knows its new
+        // trajectory, so enemy hits must pass through to Route/SendHit.
+        internal static bool ShouldAllowCosmeticDamage(bool cosmetic, bool deflected, bool targetIsPlayer, bool targetIsRemotePuppet, bool targetIsEnemy)
+        {
+            if (!cosmetic) return true;
+            if (targetIsPlayer) return !targetIsRemotePuppet;
+            return deflected && targetIsEnemy;
+        }
+
+        internal static bool ShouldForwardProjectileTouch(bool hasIdentity, ulong id)
+        {
+            return hasIdentity && id != 0;
+        }
     }
 }

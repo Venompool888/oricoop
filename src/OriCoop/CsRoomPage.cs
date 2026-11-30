@@ -512,6 +512,7 @@ namespace OriCoop
             s_model.CodeOpen = mine && Rooms.MyRooms.Code.Length > 0;
             s_model.CanOpenCode = mine && Rooms.MyRooms.CanOpenCode;   // room-service members < seats, not the C-server seats
             s_model.InGame = s_inGame;   // T-189
+            s_model.CanHost = CsLobby.CreatedRoom || NetPlay.LocalInGameplay() || NativeModeMenu.CanHostFromRoom;
             string shownCode;
             CodeLine(out shownCode);
             s_model.HasCode = shownCode.Length > 0;

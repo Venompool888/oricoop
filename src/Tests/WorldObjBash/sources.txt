@@ -1,0 +1,9 @@
+OriCoop\Seams\Seams.cs
+OriCoop\Rules\IRulesHost.cs
+OriCoop\World\HeldEvents.cs
+OriCoop\World\OneShotTriggers.cs
+OriCoop\World\SeenEvents.cs
+OriCoop\World\ShooterFollow.cs
+OriCoop\World\TriggerTrails.cs
+OriCoop\PartnerFx.cs
+OriCoop\WorldObjSync.cs

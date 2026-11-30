@@ -117,6 +117,7 @@ static partial class StoryTests
         MirrorStartsCases();   // T-183
         SceneTripRuleCases();   // T-185
         LeftoverCases();   // T-207, T-212
+        KuroMirrorCases();   // T-264
         return failures == 0 ? 0 : 1;
     }
 }

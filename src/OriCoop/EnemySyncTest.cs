@@ -171,12 +171,13 @@ namespace OriCoop
             { string k = EnemySync.FindTestEnemyOfClass(near, c, rejected); if (k != "") return k; }
             return "";
         }
-        static IEnumerator Choose(TestHarness h, Packet chosen, string className, HashSet<string> rejected, int step)
+        static IEnumerator Choose(TestHarness h, Packet chosen, string className, HashSet<string> rejected, int step, float minDistance = 0f)
         {
             string key = ""; Vector3 saved = Own.Position;
             if (NetPlay.IsHost)
             {
                 key = Find(saved, className, rejected);
+                if (key != "" && minDistance > 0f && Vector3.Distance(EnemySync.Inspect(key).Origin, saved) < minDistance) key = "";
                 if (key == "" && Core.Scenes.Manager != null)
                 {
                     List<RuntimeSceneMetaData> areas = new List<RuntimeSceneMetaData>();
@@ -184,15 +185,18 @@ namespace OriCoop
                         if (!scene.DependantScene && scene.CanBeLoaded && scene.SceneBoundaries.Count > 0
                             && Game.Checkpoint.SaveGameData.Scenes.ContainsKey(scene.SceneMoonGuid)
                             && scene.Scene.IndexOf("boss", StringComparison.OrdinalIgnoreCase) < 0
-                            && scene.Scene.IndexOf("escape", StringComparison.OrdinalIgnoreCase) < 0) areas.Add(scene);
+                            && scene.Scene.IndexOf("escape", StringComparison.OrdinalIgnoreCase) < 0
+                            && (minDistance <= 0f || Vector3.Distance(scene.PlaceholderPosition, saved) >= minDistance)) areas.Add(scene);
                     areas.Sort(delegate(RuntimeSceneMetaData a, RuntimeSceneMetaData b) {
                         return Vector3.Distance(a.PlaceholderPosition, saved).CompareTo(Vector3.Distance(b.PlaceholderPosition, saved)); });
-                    for (int i = 0; i < areas.Count && i < 4 && key == ""; i++)
+                    int limit = minDistance > 0f ? 10 : 4;
+                    for (int i = 0; i < areas.Count && i < limit && key == ""; i++)
                     {
                         Vector3 point = areas[i].PlaceholderPosition;
                         h.Note(s_tag + " search " + className + " scene=" + areas[i].Scene + " position=" + point);
                         EnemySync.LoadTestArea(point); Plugin.Teleport(Own, point);
                         yield return Wait(2f); key = Find(point, className, rejected);
+                        if (key != "" && minDistance > 0f && Vector3.Distance(EnemySync.Inspect(key).Origin, saved) < minDistance) key = "";
                     }
                 }
             }
@@ -346,6 +350,39 @@ namespace OriCoop
                 yield return Barrier(h, 24, chosen.Key);
                 if (Has(24)) h.Check(BothSameGrant(chosen, 24) && Agreement(chosen.Key, 24),
                     s_tag + "b peers keep one agreed owner/epoch during damage");
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(chosen.Key)) EnemySync.EndTestEnemy(chosen.Key);
+                Own.Mortality.DamageReciever.IsImmortal = immortal; Plugin.Teleport(Own, saved);
+            }
+        }
+        // T-266: non-owner DamageType.Projectile hit (Bash-deflected shot) forwards to owner and deals 4x damage.
+        static IEnumerator ProjectileDamage(TestHarness h)
+        {
+            Packet chosen = new Packet(); Vector3 saved = Own.Position;
+            bool immortal = Own.Mortality.DamageReciever.IsImmortal;
+            Own.Mortality.DamageReciever.IsImmortal = true;
+            try
+            {
+                yield return Choose(h, chosen, "", null, 400);
+                h.Check(!string.IsNullOrEmpty(chosen.Key), s_tag + "p projectile damage candidate available");
+                if (string.IsNullOrEmpty(chosen.Key)) yield break;
+                yield return Ready(h, chosen, 401, NetPlay.IsHost ? -10f : 10f);
+                if (!chosen.Ready) yield break;
+                bool owner = OwnerHere(chosen);
+                if (owner && SameGrant(chosen, EnemySync.Inspect(chosen.Key))) EnemySync.PrepareTestEnemy(chosen.Key, 80f);
+                yield return Wait(0.5f); yield return Barrier(h, 402, chosen.Key);
+                if (!Has(402)) yield break;
+                bool agreed = BothSameGrant(chosen, 402) && Agreement(chosen.Key, 402);
+                h.Check(agreed, s_tag + "p peers agree on one owner/epoch before projectile hit");
+                if (!agreed) yield break;
+                float baseline = owner ? EnemySync.Inspect(chosen.Key).Health : Part[402].Health;
+                if (!owner) EnemySync.TestAttack(chosen.Key, 5f, false, DamageType.Projectile);
+                yield return Wait(1f); float after = EnemySync.Inspect(chosen.Key).Health;
+                h.Note(s_tag + "p baseline=" + F(baseline) + " projectileDelta=" + F(baseline - after));
+                h.Check(Mathf.Abs(baseline - after - 20f) < 0.01f, s_tag + "p DamageType.Projectile from non-owner dropped health by 20");
+                yield return Barrier(h, 403, chosen.Key);
             }
             finally
             {
@@ -846,11 +883,184 @@ namespace OriCoop
         {
             for (int i = 0; i < Families.Length; i++) yield return Family(h, Families[i], found, 100 + i * 10);
         }
+        // T-275: single death + revive keeps a killed enemy dead; team wipe resets EnemySync and respawns it.
+        static Vector3 s_home;
+        static IEnumerator WipeRespawn(TestHarness h)
+        {
+            if (DifficultyController.Instance.Difficulty == DifficultyMode.OneLife) yield break;
+            const int step = 500;
+            Packet chosen = new Packet();
+            Vector3 saved = s_home != Vector3.zero ? s_home : (Own != null ? Own.Position : Vector3.zero);
+            if (Own != null && s_home != Vector3.zero) { Plugin.Teleport(Own, s_home); yield return Wait(0.5f); }
+            bool immortal = Own != null && Own.Mortality.DamageReciever.IsImmortal;
+            if (Own != null) Own.Mortality.DamageReciever.IsImmortal = true;
+            RespawningPlaceholder modifiedPlaceholder = null;
+            float savedRespawnTime = 0f;
+            bool savedRespawnOnScreen = false;
+            try
+            {
+                yield return Choose(h, chosen, "", null, step, 140f);
+                if (string.IsNullOrEmpty(chosen.Key)) { h.Note(s_tag + "w skipped: no test enemy found"); yield break; }
+                Place(chosen.Origin, NetPlay.IsHost ? -8f : 3f);
+                yield return FamilyPresence(chosen);
+                yield return Ready(h, chosen, step + 1, NetPlay.IsHost ? -8f : 3f);
+                if (!chosen.Ready) yield break;
+
+                // Save a checkpoint back at the spawn room (`saved`) while the enemy is still alive in save data,
+                // so a team wipe reloads both peers away from the enemy's scene (unloading it cleanly like normal co-op play).
+                Place(saved, NetPlay.IsHost ? -1f : 1f);
+                yield return Wait(0.4f);
+                if (NetPlay.IsHost)
+                {
+                    Own.Mortality.Health.RestoreAllHealth();
+                    GameController.Instance.CreateCheckpoint();
+                }
+                float linkBy = Now + 5f;
+                while (Now < linkBy && !Revive.HaveLink) yield return null;
+                yield return Wait(0.5f);
+
+                // Walk back to the enemy's room and verify it is alive and synced before killing it.
+                Place(chosen.Origin, NetPlay.IsHost ? -8f : 3f);
+                yield return FamilyPresence(chosen);
+                yield return Ready(h, chosen, step + 2, NetPlay.IsHost ? -8f : 3f);
+                if (!chosen.Ready) yield break;
+
+                foreach (RespawningPlaceholder placeholder in RespawningPlaceholder.All)
+                {
+                    if (placeholder != null && Vector3.Distance(placeholder.Position, chosen.Origin) < 0.05f)
+                    {
+                        modifiedPlaceholder = placeholder;
+                        savedRespawnTime = placeholder.RespawnTime;
+                        savedRespawnOnScreen = placeholder.RespawnOnScreen;
+                        placeholder.RespawnTime = 120f;
+                        placeholder.RespawnOnScreen = false;
+                        break;
+                    }
+                }
+
+                // Kill the enemy on its current owner.
+                if (EnemySync.Inspect(chosen.Key).Owner) EnemySync.TestAttack(chosen.Key, 1000f, false);
+                float deadBy = Now + 5f;
+                while (Now < deadBy && (EnemySync.Inspect(chosen.Key).Present || !EnemySync.Inspect(chosen.Key).Dead)) yield return null;
+                yield return Wait(0.4f);
+                yield return Barrier(h, step + 3, chosen.Key);
+                if (!Has(step + 3)) yield break;
+                EnemySync.Probe killed = EnemySync.Inspect(chosen.Key);
+                h.Check(!killed.Present && killed.Dead, s_tag + "w enemy killed before death checks");
+                if (killed.Present || !killed.Dead) yield break;
+
+                // Part A: single player dies and revives -> no checkpoint reload, enemy stays dead.
+                int restores0 = TestHarness.RestoreCheckpointCalls;
+                int resets0 = EnemySync.CheckpointResets;
+                if (!NetPlay.IsHost)
+                {
+                    Own.Mortality.DamageReciever.IsImmortal = false;
+                    Own.Mortality.DamageReciever.OnKill(new Damage(1000f, Vector2.zero, Own.Position, DamageType.Spikes, null));
+                    Own.Mortality.DamageReciever.IsImmortal = true;
+                }
+                float downBy = Now + 6f;
+                while (Now < downBy && (NetPlay.IsHost ? Revive.DownedOf(2) == null : !Revive.IsDowned(Own))) yield return null;
+                h.Check(NetPlay.IsHost ? Revive.DownedOf(2) != null : Revive.IsDowned(Own), s_tag + "w guest downed without wipe");
+                yield return Barrier(h, step + 6, chosen.Key);
+                if (!Has(step + 6)) yield break;
+                if (!NetPlay.IsHost) h.Check(Revive.TestSelfReviveNow(Players.LocalSeat), s_tag + "w guest revives without reload");
+                float upBy = Now + 6f;
+                while (Now < upBy && Revive.AnyDowned) yield return null;
+                yield return Wait(0.8f);
+                yield return Barrier(h, step + 4, chosen.Key);
+                if (!Has(step + 4)) yield break;
+                EnemySync.Probe afterRevive = EnemySync.Inspect(chosen.Key);
+                h.Check(TestHarness.RestoreCheckpointCalls == restores0 && EnemySync.CheckpointResets == resets0
+                    && !afterRevive.Present && afterRevive.Dead,
+                    s_tag + "w single death and revive keeps killed enemy dead (reloads=" + (TestHarness.RestoreCheckpointCalls - restores0)
+                    + ", resets=" + (EnemySync.CheckpointResets - resets0)
+                    + ", present=" + afterRevive.Present + ", dead=" + afterRevive.Dead + ")");
+
+                // Part B: move away so the cleared room unloads, then all players die (team wipe) -> checkpoint reload resets EnemySync; walking back respawns it on both peers.
+                Place(saved, NetPlay.IsHost ? -1f : 1f);
+                float preUnloadBy = Now + 6f;
+                while (Now < preUnloadBy && EnemySync.Inspect(chosen.Key).PlaceholderLoaded) yield return null;
+                yield return Barrier(h, step + 8, chosen.Key);
+                if (!Has(step + 8)) yield break;
+
+                restores0 = TestHarness.RestoreCheckpointCalls;
+                resets0 = EnemySync.CheckpointResets;
+                int loads0 = SaveSync.GuestLoads;
+                Own.Mortality.DamageReciever.IsImmortal = false;
+                Own.Mortality.Health.RestoreAllHealth();
+                Own.Mortality.DamageReciever.OnKill(new Damage(1000f, Vector2.zero, Own.Position, DamageType.Spikes, null));
+
+                float wipeBy = Now + 45f;
+                while (Now < wipeBy && !(TestHarness.RestoreCheckpointCalls > restores0
+                    && SaveSync.Ready && NetPlay.LocalInGameplay() && !Revive.AnyDowned
+                    && Own != null && Own.gameObject.activeInHierarchy && P2Context.P2 != null
+                    && (NetPlay.IsHost || SaveSync.GuestLoads > loads0)))
+                {
+                    yield return null;
+                }
+                h.Check(TestHarness.RestoreCheckpointCalls > restores0 && EnemySync.CheckpointResets > resets0
+                    && SaveSync.Ready && NetPlay.LocalInGameplay()
+                    && (NetPlay.IsHost || SaveSync.GuestLoads > loads0),
+                    s_tag + "w team wipe completed checkpoint reload and reset EnemySync on this peer (resets="
+                    + (EnemySync.CheckpointResets - resets0) + ")");
+
+                // Wait for the enemy's room to unload at the checkpoint position before the guest walks back alone.
+                float unloadBy = Now + 6f;
+                while (Now < unloadBy && EnemySync.Inspect(chosen.Key).PlaceholderLoaded) yield return null;
+                h.Note(s_tag + "w post-wipe unloaded=" + !EnemySync.Inspect(chosen.Key).PlaceholderLoaded);
+                yield return Barrier(h, step + 7, chosen.Key);
+                if (!Has(step + 7)) yield break;
+
+                // Guest walks back to the enemy's room first (host still at checkpoint room), then host follows.
+                // Without wipe reset, the host holds stale Killed=true from before the wipe and grants Killed=true to the guest!
+                if (!NetPlay.IsHost) Place(chosen.Origin, 3f);
+                yield return Wait(2f);
+                if (NetPlay.IsHost) Place(chosen.Origin, -8f);
+                yield return FamilyPresence(chosen);
+
+                float respawnBy = Now + 8f;
+                while (Now < respawnBy)
+                {
+                    EnemySync.Probe p = EnemySync.Inspect(chosen.Key);
+                    if (p.Present && !p.Dead && p.Health > 0f && AgreementReady(chosen.Key)) break;
+                    yield return null;
+                }
+                yield return Wait(0.5f);
+                yield return Barrier(h, step + 5, chosen.Key);
+                if (!Has(step + 5)) yield break;
+                EnemySync.Probe afterWipe = EnemySync.Inspect(chosen.Key);
+                h.Check(afterWipe.Present && !afterWipe.Dead && afterWipe.Health > 0f,
+                    s_tag + "w team wipe respawns killed enemy on this peer (present=" + afterWipe.Present
+                    + ", dead=" + afterWipe.Dead + ", hp=" + afterWipe.Health + ", ownerSeat=" + afterWipe.OwnerSeat + ")");
+                h.Check(Agreement(chosen.Key, step + 5), s_tag + "w peers agree on respawned enemy ownership after team wipe");
+            }
+            finally
+            {
+                EnemySync.TestOwnerSeat = 0;
+                EnemySync.TestOwnerKey = "";
+                if (modifiedPlaceholder != null)
+                {
+                    modifiedPlaceholder.RespawnTime = savedRespawnTime;
+                    modifiedPlaceholder.RespawnOnScreen = savedRespawnOnScreen;
+                }
+                if (Own != null)
+                {
+                    Own.Mortality.DamageReciever.IsImmortal = immortal;
+                    Plugin.Teleport(Own, saved);
+                }
+            }
+        }
+        static bool AgreementReady(string key)
+        {
+            EnemySync.Probe p = EnemySync.Inspect(key);
+            return p.Present && p.Mirrored && p.Known && !p.Dead && ExpectedRole(p);
+        }
         public static IEnumerator Run(TestHarness h)
         {
             s_partnerSteps.Clear(); s_localSteps.Clear(); NetPlay.On(MsgBarrier, OnBarrier);
             h.Note(s_tag + " enemy sync: " + (NetPlay.IsHost ? "host" : "guest"));
             if (Own == null || P2Context.P2 == null) { h.Check(false, s_tag + " needs both Oris"); yield break; }
+            s_home = Own.Position;
             NetTestHarness.BotLX = 0f; NetTestHarness.BotButtons = 0;
             s_offset = 0; s_tag = "E5";
             // ORICOOP_E5_ONLY=SWARM: only the Swarm scenario (T-195), with and without lag; a shortcut while working on it.
@@ -863,14 +1073,15 @@ namespace OriCoop
                 yield break;
             }
             if (Environment.GetEnvironmentVariable("ORICOOP_E5_ONLY") == "LEFT") { yield return Leftovers(h); yield break; }   // T-208: only the leftover checks (E5k)
-            yield return Jumper(h); yield return DamageOnce(h); yield return Death(h); yield return Swarm(h); yield return Leftovers(h); yield return Hard(h);
+            if (Environment.GetEnvironmentVariable("ORICOOP_E5_ONLY") == "WIPE") { yield return WipeRespawn(h); yield break; }
+            yield return Jumper(h); yield return DamageOnce(h); yield return ProjectileDamage(h); yield return Death(h); yield return Swarm(h); yield return Leftovers(h); yield return Hard(h); yield return WipeRespawn(h);
             // E6 (every enemy family, ~5 min with E6L) is opt-in: ORICOOP_NET_E6=1, with ORICOOP_HARNESS_SEC raised (default suite budget 420 s).
             bool e6 = Environment.GetEnvironmentVariable("ORICOOP_NET_E6") == "1";
             Dictionary<string, Packet> families = new Dictionary<string, Packet>(); s_tag = "E6";
             if (e6) { yield return SweepFamilies(h, families); yield return EveryFamily(h, families); }
             // Same scenarios at 200 ms RTT (100 ms each way), the playtest relay's latency.
             s_offset = 1000; s_tag = "E5L"; NetPlay.SetSim(100, 0, 0f, 0f);
-            try { yield return Wait(1f); yield return Jumper(h); yield return DamageOnce(h); yield return Death(h); yield return Swarm(h);
+            try { yield return Wait(1f); yield return Jumper(h); yield return DamageOnce(h); yield return ProjectileDamage(h); yield return Death(h); yield return Swarm(h);
                 if (e6) { s_tag = "E6L"; yield return EveryFamily(h, families); } }
             finally { NetPlay.SetSim(0, 0, 0f, 0f); s_offset = 0; s_tag = "E5"; }
         }

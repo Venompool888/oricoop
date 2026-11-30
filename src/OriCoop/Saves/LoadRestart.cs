@@ -9,6 +9,17 @@ namespace OriCoop.Saves
     // session did not end.
     internal static class LoadRestart
     {
+        public const float FadeFallbackSeconds = 1f;
+
         public static bool IsOwn(bool loading, bool disabled) { return loading && !disabled; }
+
+        // T-263: SaveSync schedules BeginRestart as UI.Fader's fade-in callback. A concurrent native
+        // FadeFromBlack / FadeOut cancels FadeToBlack without invoking OnFadeInEvent; fall back
+        // immediately once FadeToBlack is preempted or once FadeFallbackSeconds elapses.
+        public static bool FallbackDue(bool loading, bool disabled, bool awaitingRestartFade, bool fadingToBlack, float elapsedSeconds)
+        {
+            if (!loading || disabled || !awaitingRestartFade) return false;
+            return !fadingToBlack || elapsedSeconds >= FadeFallbackSeconds;
+        }
     }
 }

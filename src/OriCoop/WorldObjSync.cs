@@ -128,6 +128,7 @@ namespace OriCoop
         {
             s_byId.Clear(); s_triggerReplicable.Clear(); s_firedOnce.Clear(); s_seen.Clear(); s_deferred.Clear(); s_trail.Clear();
             s_shooterOf.Clear(); s_followed.Clear(); s_hostShotAt.Clear();
+            s_shooterScanFrame = -1;
             s_waterAt2 = -10f; s_lastFlipActivity = -10f;
         }
 
@@ -210,7 +211,7 @@ namespace OriCoop
             return true;
         }
 
-        internal static bool HasDeferredDamage(EntityDamageReciever target)
+        internal static bool HasDeferredDamage(DamageReciever target)
         { return target != null && s_deferred.Any(d => d.Kind == KDamage && d.Target == target); }
 
         static void ReplayDeferred()
@@ -260,9 +261,19 @@ namespace OriCoop
                         Vector2 force = new Vector2(r.ReadSingle(), r.ReadSingle());
                         Vector3 pos = new Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
                         what = "damage " + type + " " + amount;
-                        EntityDamageReciever dr = Find<EntityDamageReciever>(id); found = dr != null;
-                        if (DeferIfNotStarted(kind, id, payload, dr)) { deferred = true; break; }
-                        if (dr != null && dr.gameObject.activeInHierarchy) dr.OnRecieveDamage(new Damage(amount, force, pos, type, null));
+                        DamageReciever dr = Find<DamageReciever>(id);
+                        if (dr != null)
+                        {
+                            found = true;
+                            if (DeferIfNotStarted(kind, id, payload, dr)) { deferred = true; break; }
+                            if (dr.gameObject.activeInHierarchy) dr.OnRecieveDamage(new Damage(amount, force, pos, type, null));
+                        }
+                        else
+                        {
+                            BreakingWall bw = Find<BreakingWall>(id); found = bw != null;
+                            if (DeferIfNotStarted(kind, id, payload, bw)) { deferred = true; break; }
+                            if (bw != null && bw.gameObject.activeInHierarchy) bw.OnRecieveDamage(new Damage(amount, force, pos, type, null));
+                        }
                         break;
                     }
                     case KTrigger:
@@ -297,9 +308,8 @@ namespace OriCoop
                         what = "shot"; TimedTrigger t = Find<TimedTrigger>(id); found = t != null;
                         if (t == null) { ShotsUnloaded++; found = true; what = "shot (shooter not loaded here)"; break; }
                         if (NetPlay.IsHost || !SceneStarted(t)) { what = "shot (ignored)"; break; }   // never late
-                        s_hostShotAt[id] = Time.realtimeSinceStartup;
                         ActionSequence seq = F_ttAction == null ? null : F_ttAction.GetValue(t) as ActionSequence;
-                        if (seq != null && t.gameObject.activeInHierarchy) { seq.Perform(null); ShotsFollowed++; }
+                        if (seq != null && t.gameObject.activeInHierarchy) { s_hostShotAt[id] = Time.realtimeSinceStartup; seq.Perform(null); ShotsFollowed++; }
                         else what = "shot (shooter inactive)";
                         break;
                     }
@@ -473,7 +483,7 @@ namespace OriCoop
                     if (World.ShooterFollow.DropsOwnShot(false, false, since))
                     {
                         ShotsDropped++; s_droppedSeq = __instance.GetInstanceID(); s_droppedFrame = Time.frameCount;
-                        CoopTrace.Event("phys", "wobj.shot.drop", "id", id, "since_host", since);
+                        CoopTrace.Event("phys", "wobj.shot.drop", "id", id, "since_host", since, "reason", "own_timer_follows_host");
                         return false;
                     }
                     ShotsOwn++;
@@ -509,13 +519,53 @@ namespace OriCoop
         }
 
         // ---------------------------------------------------------------- puppet damage
-        static bool PlayerDamage(DamageType t)
+        internal enum WorldDamageAction { Ignore, Suppress, Send }
+
+        internal static bool IsPlayerWorldDamageType(DamageType t)
         {
             return t == DamageType.SpiritFlame || t == DamageType.SpiritFlameSplatter || t == DamageType.ChargeFlame
-                || t == DamageType.Bash || t == DamageType.Stomp || t == DamageType.StompBlast || t == DamageType.Grenade || t == DamageType.LevelUp;
+                || t == DamageType.Bash || t == DamageType.Stomp || t == DamageType.StompBlast || t == DamageType.Grenade
+                || t == DamageType.LevelUp || t == DamageType.Projectile;
         }
-        // EnemySync's own rule (damage stamp: puppet context, puppet attack depth, puppet-owned senders / projectiles).
-        static bool PuppetDamage(Damage d) { return Players.RemoteContext || EnemySync.IsPuppetDamage(d); }
+
+        internal static WorldDamageAction DecideWorldDamage(DamageType type, bool hasProjectileSender, bool projectileDeflected, bool isPuppetDamage, float amount)
+        {
+            if (!IsPlayerWorldDamageType(type)) return WorldDamageAction.Ignore;
+            if (type == DamageType.Projectile && hasProjectileSender && !projectileDeflected) return WorldDamageAction.Ignore;
+            if (isPuppetDamage) return WorldDamageAction.Suppress;
+            if (amount <= 0f) return WorldDamageAction.Ignore;
+            return WorldDamageAction.Send;
+        }
+
+        static bool PlayerDamage(DamageType t) { return IsPlayerWorldDamageType(t); }
+        // EnemySync's own rule (damage stamp: puppet context, puppet attack depth, puppet-owned senders / projectiles)
+        // plus PartnerFx's remote-deflected projectiles so redirected shots never echo or double-damage destructibles.
+        static bool PuppetDamage(Damage d)
+        {
+            return Players.RemoteContext || EnemySync.IsPuppetDamage(d)
+                || (d != null && PartnerFx.IsRemoteDeflectedProjectile(d.Sender));
+        }
+
+        static bool HandleWorldDamage(Component target, Damage damage, string label)
+        {
+            if (!Online || s_applying || target == null || damage == null) return true;
+            DamageReciever dr = target as DamageReciever;
+            if (dr != null && dr.DisableTarget != null && !dr.DisableTarget.activeSelf) return true;
+            Projectile proj = damage.Type == DamageType.Projectile && damage.Sender != null
+                ? damage.Sender.GetComponentInParent<Projectile>() : null;
+            bool hasProj = proj != null;
+            EnemySync.ProjectileIdentity tag = hasProj ? proj.GetComponent<EnemySync.ProjectileIdentity>() : null;
+            bool deflected = hasProj && (proj.HasBeenBashedByOri || (tag != null && tag.Deflected));
+            WorldDamageAction action = DecideWorldDamage(damage.Type, hasProj, deflected, PuppetDamage(damage), damage.Amount);
+            if (action == WorldDamageAction.Suppress) { PuppetSuppressed++; return false; }
+            if (action == WorldDamageAction.Ignore) return true;
+            int id = IdOf(target);
+            float amount = damage.Amount; int type = (int)damage.Type; Vector2 f = damage.Force; Vector3 p = damage.Position;
+            SendEvent(KDamage, id, w => { w.Write(amount); w.Write(type); w.Write(f.x); w.Write(f.y); w.Write(p.x); w.Write(p.y); w.Write(p.z); },
+                "damage " + label + " " + damage.Type + " " + amount);
+            CoopTrace.Event("phys", "wobj.damage", "id", id, "target", label, "type", damage.Type, "amount", amount);
+            return true;
+        }
         // Hazard triggers that are safe to run on the partner's PC: no scene load, checkpoint, world event, character /
         // camera / input / story action (StorySync owns story sequences).
         static readonly HashSet<string> DeniedActions = new HashSet<string> {
@@ -657,22 +707,38 @@ namespace OriCoop
             }
         }
 
-        // Breakable walls / floors (Entity with EntityDamageReciever that is not an enemy; EnemySync owns enemies): the
-        // attacker's PC applies its own hits and sends them; the puppet's hits on the local copy are dropped.
+        // Breakable walls / floors (EntityDamageReciever, plain DamageReciever, and BreakingWall; EnemySync owns enemies):
+        // the attacker's PC applies its own hits and sends them; the puppet's hits on the local copy are dropped.
         [HarmonyPatch(typeof(EntityDamageReciever), "OnRecieveDamage")]
         static class WorldEntityDamage
         {
             static bool Prefix(EntityDamageReciever __instance, Damage damage)
             {
-                if (!Online || s_applying || damage == null || __instance.Entity == null || __instance.Entity is Enemy) return true;
-                if (!PlayerDamage(damage.Type)) return true;
-                if (PuppetDamage(damage)) { PuppetSuppressed++; return false; }
-                if (damage.Amount <= 0f) return true;
-                int id = IdOf(__instance);
-                float amount = damage.Amount; int type = (int)damage.Type; Vector2 f = damage.Force; Vector3 p = damage.Position;
-                SendEvent(KDamage, id, w => { w.Write(amount); w.Write(type); w.Write(f.x); w.Write(f.y); w.Write(p.x); w.Write(p.y); w.Write(p.z); },
-                    "damage " + __instance.Entity.name + " " + damage.Type + " " + amount);
-                return true;
+                if (__instance == null || __instance.Entity is Enemy) return true;
+                if (__instance.Entity == null && __instance.GetComponentInParent<Enemy>() != null) return true;
+                string label = __instance.Entity != null ? __instance.Entity.name : __instance.name;
+                return HandleWorldDamage(__instance, damage, label);
+            }
+        }
+
+        [HarmonyPatch(typeof(DamageReciever), "OnRecieveDamage")]
+        static class WorldDamageReciever
+        {
+            static bool Prefix(DamageReciever __instance, Damage damage)
+            {
+                // EntityDamageReciever is handled by WorldEntityDamage before OnModifyDamage/base.OnRecieveDamage runs.
+                if (__instance == null || __instance is EntityDamageReciever || __instance.GetComponentInParent<Enemy>() != null) return true;
+                return HandleWorldDamage(__instance, damage, __instance.name);
+            }
+        }
+
+        [HarmonyPatch(typeof(BreakingWall), "OnRecieveDamage")]
+        static class WorldBreakingWallDamage
+        {
+            static bool Prefix(BreakingWall __instance, Damage damage)
+            {
+                if (__instance == null || __instance.GetComponentInParent<Enemy>() != null) return true;
+                return HandleWorldDamage(__instance, damage, __instance.name);
             }
         }
 

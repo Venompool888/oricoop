@@ -125,6 +125,45 @@ namespace OriCoop
                 }
                 yield return Barrier(h, step + 2);
             }
+            yield return SpiritWellGuardCheck(h);
+        }
+
+        static IEnumerator SpiritWellGuardCheck(TestHarness h)
+        {
+            if (Own == null || Own.SoulFlame == null) yield break;
+            GameObject go = new GameObject("T271_TestWell");
+            go.transform.position = Own.Position;
+            SavePedestal well = go.AddComponent<SavePedestal>();
+            well.Radius = 2f;
+            try
+            {
+                // 1. Active in-range Spirit Well must legitimately block Soul Link.
+                well.CurrentState = SavePedestal.State.Highlighted;
+                h.Check(well.IsInside && Own.SoulFlame.IsSafeToCastSoulFlame == SeinSoulFlame.SoulFlamePlacementSafety.SavePedestal,
+                    "R4 well: active in-range Spirit Well blocks Soul Link");
+
+                // 2. Disabling/unloading the Spirit Well while Highlighted must reset IsInside and stop blocking Soul Link.
+                go.SetActive(false);
+                h.Check(!well.IsInside && well.CurrentState == SavePedestal.State.Normal
+                    && Own.SoulFlame.IsSafeToCastSoulFlame != SeinSoulFlame.SoulFlamePlacementSafety.SavePedestal,
+                    "R4 well: disabled Spirit Well clears IsInside and unblocks Soul Link");
+
+                // 3. Re-enabled out-of-range Spirit Well left Highlighted must reset and stop blocking Soul Link.
+                go.SetActive(true);
+                go.transform.position = Own.Position + Vector3.right * 40f;
+                well.CurrentState = SavePedestal.State.Highlighted;
+                h.Check(!well.IsInside && well.CurrentState == SavePedestal.State.Normal
+                    && Own.SoulFlame.IsSafeToCastSoulFlame != SeinSoulFlame.SoulFlamePlacementSafety.SavePedestal,
+                    "R4 well: out-of-range Spirit Well clears IsInside and unblocks Soul Link");
+            }
+            finally
+            {
+                SavePedestal.All.Remove(well);
+                UnityEngine.Object.Destroy(go);
+                if (Own.Abilities != null && Own.Abilities.SpiritFlame != null)
+                    Own.Abilities.SpiritFlame.RemoveLock("savePedestal");
+            }
+            yield break;
         }
 
         internal static void CastSoulLink(SeinCharacter s)

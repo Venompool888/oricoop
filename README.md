@@ -5,7 +5,7 @@ Fan-made co-op mod for *Ori and the Blind Forest: Definitive Edition* (BepInEx 5
 
 | | |
 |---|---|
-| Plugin version / 插件版本 | **0.2.5** |
+| Plugin version / 插件版本 | **0.2.8** |
 | Local co-op / 同屏双人 | Works: second Ori on a second controller, shared camera, revive. 可用 |
 | Online, 2 players / 双人联机 | Works (experimental): LAN play (host mode), your own server (C-server, room code), Steam friends. 可用（实验性） |
 | Online, up to 4 players / 最多四人联机 | Experimental, including Steam friend rooms. 实验性支持，包含 Steam 好友房间。 |

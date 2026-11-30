@@ -146,5 +146,13 @@ static partial class StoryTests
             running = new[] { "ambient loop", "map 04" };
             Equal(false, StoryLockRepair.Due(5f, false, 3f, false, lookup));
         });
+        Check("T-263 lock repair distinguishes active long native timelines from stuck 60 s sequences", delegate {
+            Equal(true, StoryLockRepair.Due(60f, true, 0f, false, null, false));
+            Equal(false, StoryLockRepair.Due(60f, true, 0f, false, null, true));
+            Equal(false, StoryLockRepair.Due(81f, false, 80f, false, null, true));
+            Equal(false, StoryLockRepair.Due(299.9f, true, 0f, false, null, true));
+            Equal(true, StoryLockRepair.Due(300f, true, 0f, false, null, true));
+            Equal(false, StoryLockRepair.Due(300f, true, 0f, true, null, true));
+        });
     }
 }

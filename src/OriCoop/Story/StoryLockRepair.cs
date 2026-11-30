@@ -8,6 +8,7 @@ namespace OriCoop.Story
     {
         public const float Stale = 3f;       // orphaned lock
         public const float Longest = 60f;    // a story sequence still running: give up waiting (StoryLedger.LocalEnded)
+        public const float ActiveTimelineLongest = 300f;   // T-263: active long native timeline ceiling
 
         public static bool Due(float heldSeconds, bool storySequenceRunning)
         {
@@ -21,6 +22,14 @@ namespace OriCoop.Story
         {
             if (paused || !Due(heldSeconds, storySequenceRunning || secondsSinceStoryRan < Gap)) return false;
             return heldSeconds >= Longest || anySequenceRunning == null || !anySequenceRunning();
+        }
+
+        public static bool Due(float heldSeconds, bool storySequenceRunning, float secondsSinceStoryRan,
+            bool paused, Func<bool> anySequenceRunning, bool activeTimeline)
+        {
+            if (paused) return false;
+            if (!activeTimeline) return Due(heldSeconds, storySequenceRunning, secondsSinceStoryRan, false, anySequenceRunning);
+            return heldSeconds >= ActiveTimelineLongest;
         }
 
         // T-235: only a sequence that can lock or unlock input can still own the lock or be the continuation that ends it.

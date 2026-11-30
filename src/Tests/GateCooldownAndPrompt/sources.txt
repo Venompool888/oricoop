@@ -1,0 +1,5 @@
+OriCoop\Seams\Seams.cs
+OriCoop\Story\GateCore.cs
+OriCoop\ForcedSync.cs
+OriCoop\ForcedSync.Wait.cs
+OriCoop\P2Hud.cs

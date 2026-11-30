@@ -123,6 +123,19 @@ partial class SaveTests
             Check(!LoadRestart.IsOwn(true, true), "a quit after a failed (disabled) load was taken for the load restart");
             Check(!LoadRestart.IsOwn(false, false) && !LoadRestart.IsOwn(false, true), "no load running, yet taken for one");
         });
+        Run("T-263 load restart fallback fires immediately when FadeToBlack is preempted and caps suspended fades", delegate {
+            // Normal FadeToBlack in progress: let the 0.25 s fade complete naturally.
+            Check(!LoadRestart.FallbackDue(true, false, true, true, 0.046f), "normal fade triggered fallback early");
+            Check(!LoadRestart.FallbackDue(true, false, true, true, 0.99f), "normal fade triggered fallback before 1 s");
+            // Native FadeFromBlack preempted FadeToBlack 46 ms later: trigger BeginRestart immediately.
+            Check(LoadRestart.FallbackDue(true, false, true, false, 0.046f), "preempted fade did not trigger fallback");
+            // Suspended/stalled FadeToBlack hits deterministic 1 s deadline.
+            Check(LoadRestart.FallbackDue(true, false, true, true, 1.0f), "stalled fade did not trigger fallback at 1 s");
+            // Title load (no fade scheduled), already restarted, disabled, or not loading never trigger fallback.
+            Check(!LoadRestart.FallbackDue(true, false, false, false, 5f), "title load or already-restarted triggered fallback");
+            Check(!LoadRestart.FallbackDue(true, true, true, false, 0.5f), "disabled SaveSync triggered fallback");
+            Check(!LoadRestart.FallbackDue(false, false, true, false, 0.5f), "non-loading SaveSync triggered fallback");
+        });
         Run("co-op save paths", FolderPathTests);
         Run("first empty co-op slot", EmptyCoopSlotTests);
         RunRoomSaveTests();
