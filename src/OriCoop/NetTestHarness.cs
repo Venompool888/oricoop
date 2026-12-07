@@ -2804,10 +2804,11 @@ namespace OriCoop
                     }
                     MenuScreenManager menu = UI.Menu;
                     SeinCharacter ori = Own;
-                    bool checkMenu = PhaseOn("S4") && menu != null && !menu.MainMenuVisible && ori != null && !ori.IsSuspended;
+                    bool checkMenu = (PhaseOn("S4") || PhaseOn("ESC")) && menu != null && !menu.MainMenuVisible && ori != null && !ori.IsSuspended;
                     bool help = false;
                     if (checkMenu)
                     {
+                        h.Note("G screens before opening pause: " + ScreenDetails(menu, ori));
                         menu.ShowMenuScreen();
                         help = NetStoryTest.TryOpenHelp();
                         h.Note("G screens before F8: " + ScreenDetails(menu, ori));
@@ -2865,9 +2866,13 @@ namespace OriCoop
 
         static string ScreenDetails(MenuScreenManager menu, SeinCharacter ori)
         {
+            SeinCharacter current = Characters.Sein;
             return "pause=" + menu.MainMenuVisible + " help=" + SessionRules.PopupOpen + " F8=" + CoopMenu.IsOpen
                 + " live=" + SessionRules.LiveScreen + " suspended=" + ori.IsSuspended + " locked=" + GameController.Instance.InputLocked
                 + " gameplay=" + NetPlay.LocalInGameplay() + " roomPage=" + CsRoomPage.InGame + " noPause=" + SessionRules.NoPause
+                + " ownActive=" + ori.gameObject.activeInHierarchy + " currentIsOwn=" + (current == ori)
+                + " currentActive=" + (current != null && current.gameObject.activeInHierarchy) + " currentIsPuppet=" + (current != null && current == P2Context.P2)
+                + " loading=" + GameController.Instance.IsLoadingGame + " title=" + (GameStateMachine.Instance != null && GameStateMachine.Instance.IsInExtendedTitleScreen())
                 + " state=" + (GameStateMachine.Instance == null ? "unknown" : GameStateMachine.Instance.CurrentState.ToString());
         }
 
