@@ -9,7 +9,7 @@ using OriCoop.Authority;
 namespace OriCoop
 {
     // Online pushable-stone phase P. Both PCs observe their own game; numbered barriers use message 72.
-    public static class NetPhysTest
+    public static partial class NetPhysTest
     {
         const byte MsgBarrier = 72;
         static readonly Dictionary<int, Sample> s_localSteps = new Dictionary<int, Sample>();
@@ -27,7 +27,7 @@ namespace OriCoop
             public float Extra;   // one scenario-defined number (PH: share of frames on ground)
         }
 
-        static SeinCharacter Own { get { return P2Context.P1; } }
+        static SeinCharacter Own { get { return P2Context.P1 != null ? P2Context.P1 : Game.Characters.Sein; } }
         static SeinCharacter Puppet { get { return P2Context.P2; } }
         static string F(float value) { return value.ToString("F2"); }
         static string V(Vector3 value) { return "(" + F(value.x) + "," + F(value.y) + ")"; }
@@ -834,6 +834,11 @@ namespace OriCoop
                     else if (scenario == "PI") yield return PushSameStone(h, block, resting, restingRot, host, true);
                     else if (scenario == "PF") yield return Handover(h, block, resting, restingRot, host);
                     else if (scenario == "PG") yield return DownedHolder(h, block, resting, restingRot, host);
+                    else if (scenario == "PJ")
+                    {
+                        yield return DepartedHolder(h, block, resting, restingRot, host);
+                        if (block == null) block = FindBlock(scene, true);
+                    }
                     else h.Check(false, "P co-op scenario '" + scenario + "' exists (PH, PE, PF, PG)");
                 }
                 yield return CoopReset(h, 290, block, resting, restingRot, host);
